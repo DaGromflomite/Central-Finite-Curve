@@ -26,6 +26,14 @@ for pkg in ("meshtastic", "tkintermapview", "pypubsub", "pubsub", "serial",
     except Exception:
         pass
 
+# Heavy packages that live in this dev environment (media/data tooling) but that the widget never
+# imports. Without these excludes PyInstaller's auto-analysis sweeps them in — llvmlite alone is
+# 115 MB — bloating the installer ~3x. CFC uses tkinter, meshtastic, pyserial, PIL, requests,
+# soundfile/sounddevice (needs numpy — kept) and bleak; none of the below.
+EXCLUDE = ["numba", "llvmlite", "librosa", "scipy", "pandas", "matplotlib", "plotly", "dash",
+           "jedi", "IPython", "notebook", "sympy", "pytest", "faster_whisper", "imageio_ffmpeg",
+           "cv2", "sklearn", "tensorflow", "torch"]
+
 a = Analysis(
     ["mesh_widget.pyw"],
     pathex=[],
@@ -34,7 +42,7 @@ a = Analysis(
     hiddenimports=hiddenimports,
     hookspath=[],
     runtime_hooks=[],
-    excludes=[],
+    excludes=EXCLUDE,
     noarchive=False,
 )
 pyz = PYZ(a.pure)
