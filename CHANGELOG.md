@@ -1,5 +1,23 @@
 # Changelog
 
+## 0.7.0-beta — 2026-12-12
+
+- **The map is now a live view.** It shows nodes that are currently transmitting plus
+  internet-registered nodes, and a node drops off an hour after its last transmission. One hour
+  matches how often a Meshtastic node broadcasts its position by default, so a node that has really
+  gone quiet clears off while a healthy one stays. Set the window from the map's "Show" list:
+  **Live (last hour) · Last 2 hours · Last 3 hours · Last day · All time**.
+- **Nodes with no location are listed, not faked.** A node that never sends a position (many relay,
+  base and muted nodes, or any node with GPS turned off) used to get a hollow pin placed near you.
+  Those are gone — such nodes now appear in a small **"Active · no GPS"** list at the top-right of
+  the map (click a name to open its card), so the map only ever shows pins at real locations.
+- **New: movement trails.** Turn on "Trails" in the map toolbar to draw a line through each node's
+  past positions, so you can watch a node move — the same idea as the drone flight path. Trails
+  follow the live view: when a node drops off, its trail goes with it.
+- **A node is plotted the instant it sends a GPS fix.** Its location is read straight from the
+  position packet as it arrives (and its pin moves as new fixes come in), instead of waiting for the
+  next scan of the radio's node database.
+
 ## 0.6.8-beta — 2026-11-26
 
 - **Fixed: nodes with no location were drawn miles away from you.** Nodes that never send a

@@ -723,6 +723,62 @@ class Gui(unittest.TestCase):
         self.assertEqual(logged, [], "errors were logged: " + "; ".join(r.getMessage() for r in logged))
         return results
 
+    def test_position_packet_plots_node(self):
+        """A node we hear a GPS fix from is plotted at that real location right away — even if the
+        radio's node DB has no entry for it yet. Guards the 'sends GPS -> on the map' guarantee."""
+        NID = "!abcd1234"
+        FIX = (41.95123, -79.90456)
+
+        def feed(app, root, r):
+            app.handle_packet({"fromId": NID, "id": 55501, "to": 0xFFFFFFFF, "channel": 0,
+                               "decoded": {"portnum": "POSITION_APP", "position": {
+                                   "latitudeI": int(FIX[0] * 1e7), "longitudeI": int(FIX[1] * 1e7),
+                                   "latitude": FIX[0], "longitude": FIX[1]}}}, app.iface)
+
+        def check(app, root, r):
+            app.refresh()
+            root.update()
+            h = app.history.get(NID, {})
+            r["hist_pos"] = (h.get("lat"), h.get("lon"))
+            r["on_map"] = NID in app.map_points
+            r["map_pos"] = app.map_points.get(NID, (None, None))[:2]
+            r["not_ring"] = NID not in app.unlocated
+
+        r = self.run_app([(2, feed), (0.5, check)])
+        self.assertEqual(r["hist_pos"], FIX)                 # captured straight from the packet
+        self.assertTrue(r["on_map"])                         # it's pinned
+        self.assertEqual(r["map_pos"], FIX)                  # at its true spot...
+        self.assertTrue(r["not_ring"])                       # ...not a hollow 'no location' ring pin
+
+    def test_movement_trail(self):
+        """With the Trails layer on, a node that moves leaves a path line through its past points;
+        a stationary node (jitter under the threshold) does not keep growing a path."""
+        NID = "!beef0001"
+
+        def step(lat, lon):
+            def fn(app, root, r):
+                app.cfg["trails_on"] = True
+                app.handle_packet({"fromId": NID, "id": hash((lat, lon)) & 0xffff, "to": 0xFFFFFFFF,
+                                   "channel": 0, "decoded": {"portnum": "POSITION_APP", "position": {
+                                       "latitudeI": int(lat * 1e7), "longitudeI": int(lon * 1e7),
+                                       "latitude": lat, "longitude": lon}}}, app.iface)
+            return fn
+
+        def check(app, root, r):
+            app.refresh()
+            root.update()
+            r["track_len"] = len(app.history.get(NID, {}).get("track", []))
+            r["has_trail"] = NID in app.trail_paths
+
+        r = self.run_app([
+            (2, step(41.9000, -79.9000)),   # first fix
+            (0.3, step(41.9010, -79.9000)),  # ~111 m north: a real move -> new track point
+            (0.3, step(41.90100005, -79.9000)),  # a few mm: jitter, must NOT add a point
+            (0.3, check),
+        ])
+        self.assertEqual(r["track_len"], 2)   # two real positions, jitter folded into the last
+        self.assertTrue(r["has_trail"])        # a line was drawn for it
+
     def test_map_resize_grip(self):
         """Dragging the corner grip resizes the map box, clamps to the window, snaps to full width,
         persists in cfg map_size, and double-click resets to automatic."""
@@ -810,7 +866,9 @@ class Gui(unittest.TestCase):
             # a node with no timestamp is no longer genuinely "active": it drops out of the Active list
             # (to History/the map) instead of lingering with a "?" — see the Active-window drop fix.
             r["untimed_listed"] = app.tree.exists("!0bad71e5")
+            # no location -> not a map pin; it shows in the "Active · no GPS" side list instead
             r["untimed_mapped"] = "!0bad71e5" in app.map_points
+            r["untimed_nogps"] = any(nid == "!0bad71e5" for nid, *_ in app.no_gps_nodes)
             del app.iface.nodes["!0bad71e5"]
             # the radio says "heard a day ago" but we saved a packet from it an hour ago: we must believe ourselves
             now = time.time()
@@ -1114,7 +1172,8 @@ class Gui(unittest.TestCase):
         self.assertEqual(r["null_island"], [])
         self.assertTrue(r["delivered"], "no delivery report for a direct message")
         self.assertFalse(r["untimed_listed"], "a node with no timestamp should drop out of the Active list")
-        self.assertTrue(r["untimed_mapped"], "a node with no timestamp was left off the map")
+        self.assertFalse(r["untimed_mapped"], "a node with no location should not be a map pin")
+        self.assertTrue(r["untimed_nogps"], "a node with no location should appear in the no-GPS side list")
         self.assertTrue(r["stale_listed"], "a node we heard an hour ago was hidden because the radio's time was stale")
         self.assertTrue(r["online_in_dest"], "an internet-map node was missing from Message-to")
         self.assertEqual(r["all_pins_in_dest"], [], "map pins missing from Message-to")

@@ -90,7 +90,7 @@ def asset_path(name):
     """Path to a bundled asset (icons), working from source and from a PyInstaller build."""
     base = getattr(sys, "_MEIPASS", HERE)
     return os.path.join(base, "assets", name)
-VERSION = "0.6.8-beta"
+VERSION = "0.7.0-beta"
 HEALTH_SECS = 600   # how often a health line (memory, CPU, nodes) goes into the log
 DEMO = False        # --demo: made-up nodes instead of a radio, with its own files (see enable_demo)
 log = logging.getLogger("centralfinitecurve")
@@ -99,6 +99,9 @@ DEFAULTS = {"mode": "serial", "port": "COM16", "host": "", "on_top": False,
             # window: full-screen is OFF by default; "fullscreen_on_start" makes it
             # permanent (the app goes full screen every launch until you untick it).
             "fullscreen": False, "fullscreen_on_start": False, "map_size": None,
+            # map starts as a LIVE view: a node drops off an hour after its last transmission
+            # (matches Meshtastic's default position-broadcast cadence), and movement trails are off.
+            "map_seen": 3600, "trails_on": False,
             "ble_address": ""}  # last Bluetooth radio chosen (mode == "ble")
 RETRY_SECS = 10
 RING_MAX_M = 150  # no-location pins sit at most this far from us (they were heard nearby)
@@ -328,9 +331,14 @@ DRONE_BANNER_SECS = 300  # the red banner hides 5 min after the last drone ping
 MSG_PANEL_LINES = 1000  # lines kept per panel (the full log stays in messages.jsonl)
 # Map "Show" choices: which radio-heard nodes get a pin, by when we last heard them.
 # "now" = the Active window (no grey pins); None = every node we've ever heard.
-MAP_SEEN = (("now", "Nodes currently active"), (3600, "Nodes active in the last hour"),
-            (86400, "Nodes active in the last day"), (30 * 86400, "Nodes active in the last month"),
-            (None, "All recorded nodes"))
+MAP_SEEN = ((3600, "Live (active in the last hour)"),
+            (7200, "Last 2 hours"),
+            (10800, "Last 3 hours"),
+            (86400, "Last day"),
+            (None, "All time"))
+# Movement trails: remember where a node has been so its past path can be drawn (like a drone track).
+TRACK_MAX_POINTS = 300      # cap per node, so history stays small on disk
+TRACK_MIN_MOVE_M = 15       # ignore GPS jitter: only record a step once the node has really moved
 _ESRI = "https://server.arcgisonline.com/ArcGIS/rest/services/{}/MapServer/tile/{{z}}/{{y}}/{{x}}"
 MAP_STYLES = {  # name -> (base tiles, label overlay or None, max zoom); all free, no API key
     "Dark": (_ESRI.format("Canvas/World_Dark_Gray_Base"), _ESRI.format("Canvas/World_Dark_Gray_Reference"), 16),
@@ -349,6 +357,7 @@ BORDER = "#24392f"   # hairline separators and card outlines (barely-there, not 
 HOVER = "#20362b"    # button / row hover
 ACCENT_DK = "#1c3a16"  # muted accent fill behind selected tabs
 SCRIM = "#000000"    # dimming behind a modal side panel (used with low alpha)
+TRAIL = "#6ad7e5"    # Rick-cyan movement trails: tells a node's past path apart from its green pin
 
 
 def load_cfg():
@@ -358,6 +367,8 @@ def load_cfg():
             cfg.update(json.load(f))
     except (OSError, ValueError):
         pass
+    if cfg.get("map_seen") == "now":  # old value tied the map to the Active-tab window; now it's a live hour
+        cfg["map_seen"] = 3600
     return cfg
 
 
@@ -2015,6 +2026,7 @@ class App:
             self._online_center = None
             self._move_job = None
             self.acc_polys = {}
+            self.trail_paths = {}  # node id -> (map path obj, cache key) for movement trails
             self.last_me = (None, {})
             self.info_win = None
 
@@ -2023,6 +2035,7 @@ class App:
             self.ac_var = tk.BooleanVar(value=bool(self.cfg.get("aircraft_on", False)))
             self.as_var = tk.BooleanVar(value=bool(self.cfg.get("airspace_on", False)))
             self.names_var = tk.BooleanVar(value=self.names_on)
+            self.trails_var = tk.BooleanVar(value=bool(self.cfg.get("trails_on", False)))
             toolbar = tk.Frame(f3, bg=BG)
             toolbar.pack(side="top", fill="x")
             row1 = tk.Frame(toolbar, bg=BG)
@@ -2049,6 +2062,7 @@ class App:
             layer(row2, "Aircraft", self.ac_var, self.toggle_aircraft, AIRCRAFT).pack(side="left", padx=2)
             layer(row2, "Airspace", self.as_var, self.toggle_airspace, "#4fb3ff").pack(side="left", padx=2)
             layer(row2, "Names", self.names_var, self.toggle_names, FG).pack(side="left", padx=2)
+            layer(row2, "Trails", self.trails_var, self.toggle_trails, TRAIL).pack(side="left", padx=2)
             self.filter_btn = tk.Button(row2, text=self.map_filter, width=9, command=self.cycle_filter, **tbtn)
             self.filter_btn.pack(side="right", padx=2)
             tk.Label(row2, text="show:", bg=BG, fg=DIM, font=("Segoe UI", 8)).pack(side="right", padx=(6, 2))
@@ -2071,6 +2085,17 @@ class App:
                                         activebackground=ACCENT, command=self.on_zoom_slider)
             self.zoom_slider.place(in_=self.map, x=20, y=20)
             self.slider_job = None
+
+            # "Active · no GPS" panel, top-right of the map: active nodes we can't pin (they never
+            # sent a location). Placed only when there are any; each row opens that node's card.
+            self.nogps_panel = tk.Frame(f3, bg=PANEL, highlightbackground=BORDER, highlightthickness=1)
+            self.nogps_title = tk.Label(self.nogps_panel, bg=PANEL, fg=DIM, anchor="w", padx=6, pady=2,
+                                        font=("Segoe UI", 8, "bold"))
+            self.nogps_title.pack(fill="x")
+            self.nogps_body = tk.Frame(self.nogps_panel, bg=PANEL)
+            self.nogps_body.pack(fill="both")
+            self.nogps_key = None
+            self.no_gps_nodes = []
 
             # node stepper overlaid at the bottom of the map
             btn = dict(bg=PANEL, fg=FG, relief="flat", activebackground=HOVER, font=("Segoe UI", 9))
@@ -3395,6 +3420,15 @@ class App:
             if r is not None:
                 h["rssi"] = r
                 h["best_rssi"] = max(r, h.get("best_rssi", r))
+            # Capture a GPS fix straight from the packet, the moment one arrives, instead of waiting
+            # for the next NodeDB poll (or depending on the library having folded it into iface.nodes).
+            # Any packet can carry a position (POSITION_APP, or a NODEINFO with one): if it's a real fix,
+            # store it so the node is plotted at its true location right away.
+            pos = (packet.get("decoded") or {}).get("position") or {}
+            if real_pos(pos):
+                if (h.get("lat"), h.get("lon")) != (pos["latitude"], pos["longitude"]):
+                    h["lat"], h["lon"] = pos["latitude"], pos["longitude"]
+                self.record_track(h, pos["latitude"], pos["longitude"], now)
             self.hist_dirty = True
         dec = packet.get("decoded", {})
         req = dec.get("requestId")
@@ -3706,8 +3740,10 @@ class App:
                 if h.get("name") != name:
                     h["name"], self.hist_dirty = name, True
                 p = n.get("position", {})
-                if real_pos(p) and (h.get("lat"), h.get("lon")) != (p["latitude"], p["longitude"]):
-                    h["lat"], h["lon"], self.hist_dirty = p["latitude"], p["longitude"], True
+                if real_pos(p):
+                    if (h.get("lat"), h.get("lon")) != (p["latitude"], p["longitude"]):
+                        h["lat"], h["lon"], self.hist_dirty = p["latitude"], p["longitude"], True
+                    self.record_track(h, p["latitude"], p["longitude"], last or now)
                 role = u.get("role", "CLIENT")
                 if h.get("role") != role:
                     h["role"], self.hist_dirty = role, True
@@ -3852,11 +3888,11 @@ class App:
             label = "Me (approx. location from internet provider)" if self.cfg.get("home_source") == "ip" \
                 else "Me (home)"
             points[my_id] = (*home, label, ACCENT, False, now)
-        anchor = points[my_id][:2] if my_id in points else home
-        # nodes heard by radio that never sent a location still go on the map: a hollow pin in a ring
-        # around us, so every node shows up the moment it's heard
-        self.unlocated = set()
-        ring = []
+        self.unlocated = set()  # no fake-location pins any more; kept so trails/fit stay happy
+        # Nodes we can't place (the node never sent a location) don't get a bogus pin — they're
+        # listed in a small "Active · no GPS" panel on the map instead, so the map only ever shows
+        # pins at real locations (heard GPS fix, or the internet map), and stays a true live view.
+        no_gps = []
         span = self.seen_span(window)
         for nid, h in self.history.items():
             if span is not None and now - h.get("last", 0) > span:
@@ -3870,26 +3906,18 @@ class App:
             elif nid in self.online:
                 o = self.online[nid]  # it's on the internet map: borrow that location, keep our colour
                 points[nid] = (o["lat"], o["lon"], label + " (location via internet)", color, rep, h.get("last", 0))
-            elif anchor:
-                ring.append((nid, label + " (no location)", color, rep, h.get("last", 0)))
-        for nid, name in self.untimed.items():  # known to our radio but never timestamped: still on the map
-            if nid in points or any(r[0] == nid for r in ring):
+            else:
+                no_gps.append((nid, h.get("name", nid) + (" [R]" if rep else ""), h.get("last", 0)))
+        for nid, name in self.untimed.items():  # known to our radio but never timestamped
+            if nid in points or any(r[0] == nid for r in no_gps):
                 continue
-            label = name + " (time unknown)"
             if nid in self.online:
                 o = self.online[nid]
-                points[nid] = (o["lat"], o["lon"], label + " (location via internet)", DIM, False, 0)
-            elif anchor:
-                ring.append((nid, label, DIM, False, 0))
-        if ring:
-            # ~70 px from the anchor so close-up pins don't overlap, but never more than RING_MAX_M away:
-            # zoomed out, 70 px is many miles and put no-GPS nodes miles from where they really are
-            mpp = 156543.03 * math.cos(math.radians(anchor[0])) / 2 ** round(self.map.zoom)
-            spots = circle(anchor[0], anchor[1], min(70 * mpp, RING_MAX_M), points=max(len(ring), 4))
-            for i, (nid, label, color, rep, last) in enumerate(sorted(ring)):
-                lat, lon = spots[i if len(ring) >= 4 else i + 1]  # a lone pin sits above the anchor
-                points[nid] = (lat, lon, label, color, rep, last)
-                self.unlocated.add(nid)
+                points[nid] = (o["lat"], o["lon"], name + " (time unknown) (location via internet)", DIM, False, 0)
+            else:
+                no_gps.append((nid, name, 0))
+        self.no_gps_nodes = no_gps
+        self.update_nogps_list(no_gps)
         accuracy = {}  # node id -> blur radius in metres, internet nodes only
         short = {}     # node id -> on-map text for internet nodes (full detail goes in the bottom bar)
         zoomed_in = round(self.map.zoom) >= 10
@@ -3971,12 +3999,66 @@ class App:
                     marker_color_circle=color, marker_color_outside=outline,
                     icon=self.map.pin(color, outline), icon_anchor="s",
                     command=lambda m: self.show_node_info(m.data), data=nid)
+        self.draw_trails(points)
         if points and not self.map_fitted:
             self.fit_map()
             self.map_fitted = True
         if self.map_idx < 0:
             self.update_cycle_label()
         self.sync_dest()  # online refreshes add pins without a radio refresh
+
+    def update_nogps_list(self, items):
+        """Show active nodes that have no location in a small list at the top-right of the map, instead
+        of fake pins. Clicking a name opens that node's card. Hidden when every node has a position."""
+        if not hasattr(self, "nogps_panel"):
+            return
+        items = sorted(items, key=lambda it: it[2] or 0, reverse=True)
+        key = tuple((nid, name) for nid, name, _ in items)
+        if key == self.nogps_key:
+            return  # unchanged: don't rebuild, so it doesn't flicker on every refresh
+        self.nogps_key = key
+        for w in self.nogps_body.winfo_children():
+            w.destroy()
+        if not items:
+            self.nogps_panel.place_forget()
+            return
+        self.nogps_title.config(text=f"Active · no GPS ({len(items)})")
+        for nid, name, last in items[:14]:
+            row = tk.Label(self.nogps_body, text=f"{(name or nid)[:22]}  ·  {ago(last) if last else 'time unknown'}",
+                           bg=PANEL, fg=FG, anchor="w", padx=6, pady=1, cursor="hand2", font=("Segoe UI", 8))
+            row.pack(fill="x")
+            row.bind("<Button-1>", lambda e, n=nid: self.show_node_info(n))
+            row.bind("<Enter>", lambda e, w=row: w.config(bg=HOVER))
+            row.bind("<Leave>", lambda e, w=row: w.config(bg=PANEL))
+        if len(items) > 14:
+            tk.Label(self.nogps_body, text=f"+ {len(items) - 14} more", bg=PANEL, fg=DIM,
+                     anchor="w", padx=6, pady=1, font=("Segoe UI", 8, "italic")).pack(fill="x")
+        self.nogps_panel.place(in_=self.map, relx=1.0, rely=0.0, x=-12, y=12, anchor="ne")
+
+    def draw_trails(self, points):
+        """Draw a line through each shown node's past positions (its movement trail), when the Trails
+        layer is on. Only nodes with a real location and at least two recorded steps get a line; a
+        node that drops off the map (went silent) loses its trail too, so the view stays live."""
+        want = {}  # node id -> list of (lat, lon) to draw
+        if self.cfg.get("trails_on"):
+            for nid in points:
+                if nid in self.unlocated or nid == self.last_me[0]:
+                    continue  # ring pins have no true location; our own trail would just be home
+                track = self.history.get(nid, {}).get("track") or []
+                if len(track) >= 2:
+                    want[nid] = [(float(p[0]), float(p[1])) for p in track]
+        for nid in list(self.trail_paths):  # drop trails for nodes no longer shown / layer turned off
+            if nid not in want:
+                path, _ = self.trail_paths.pop(nid)
+                path.delete()
+        for nid, pts in want.items():
+            key = (len(pts), pts[-1])  # cheap: redraw only when the path actually grew or its head moved
+            existing = self.trail_paths.get(nid)
+            if existing and existing[1] == key:
+                continue
+            if existing:
+                existing[0].delete()
+            self.trail_paths[nid] = (self.map.set_path(pts, color=TRAIL, width=2), key)
 
     def cycle_list(self):
         # newest-heard first; "Nodes" = everything that isn't a repeater
@@ -4664,6 +4746,25 @@ class App:
         if self.cfg["online_nodes"]:
             self.online_last = 0  # fetch straight away
         self.update_map()
+
+    def toggle_trails(self):
+        self.cfg["trails_on"] = bool(self.trails_var.get())
+        save_cfg(self.cfg)
+        self.update_map()
+
+    def record_track(self, h, lat, lon, t):
+        """Remember a node's position over time so its past movement can be drawn. Appends to the
+        node's `track` only once it has really moved (ignores GPS jitter) and caps the stored path."""
+        track = h.setdefault("track", [])
+        if track:
+            plat, plon = track[-1][0], track[-1][1]
+            if km_between((plat, plon), (lat, lon)) * 1000 < TRACK_MIN_MOVE_M:
+                track[-1] = [lat, lon, t]  # same spot: just freshen the time, don't grow the path
+                return
+        track.append([lat, lon, t])
+        if len(track) > TRACK_MAX_POINTS:
+            del track[:-TRACK_MAX_POINTS]
+        self.hist_dirty = True
 
     def seen_label(self):
         """Label of the map's chosen node filter; anything unknown falls back to all recorded nodes."""
