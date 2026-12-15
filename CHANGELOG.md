@@ -1,5 +1,39 @@
 # Changelog
 
+## 0.8.0-beta — 2026-12-15
+
+This release closes the gap with the official Meshtastic apps for everyday use — you can now set up
+your radio, manage channels, and do the things the phone app does, all from the widget.
+
+- **"LongFast" is now named everywhere it matters.** The primary channel and the "Everyone" send
+  target are labelled with your radio's modem preset (e.g. **LongFast**, the public default channel),
+  so you can see at a glance which mesh a broadcast reaches. Your own node card now also shows your
+  region and preset.
+- **New: Radio settings (📡 button).** Set your node's long/short name, **region**, and **modem
+  preset** right from the widget — so you can get onto LongFast / the public mesh without the phone.
+- **New: channel management.** Add, edit, delete and disable channels; set each channel's key
+  (none / default / AES128 / AES256 / custom), mute, position precision and MQTT up/downlink; and
+  **share your whole channel set as a URL + QR code**, or **import** one someone sends you.
+- **New: emoji reactions.** Right-click any message to react with a tapback (👍 ❤️ 😂 …).
+- **Easier-to-read chat.** Emoji in messages are now shown larger so they're clear at a glance, and
+  hovering any emoji pops up a small label naming it (👍 "Thumbs up", 🔥 "Fire", …).
+- **Click a node's name in chat to open its card.** Sender and recipient names in the message panels
+  are now clickable (underlined) — one click opens that node's card, with its info, charts and a
+  Message button.
+- **Hover hints on the toolbar.** Hovering a toolbar icon now shows a floating tooltip naming what it
+  does, so you don't have to guess what each button is.
+- **New: traceroute and on-demand requests.** Right-click a node to trace the route to it (with the
+  hop path), request its user info/key, position, or telemetry, or **favorite / ignore / remove** it.
+- **New: quick-chat buttons and a bell.** One-tap canned messages and an alert "bell" sit above the
+  message box.
+- **New: shared waypoints.** Right-click the map to drop a waypoint everyone on the channel sees;
+  click a waypoint to delete it.
+- **New: resend** a message that failed to deliver (right-click your message ▸ Resend).
+- **New: location-precision circles** can be toggled on the map ("Circles"), now for radio nodes too.
+- **New: more telemetry.** Node cards show air-quality (PM/CO₂), power-sensor and mesh-stats values
+  when a node sends them, plus **sparkline charts** of battery, voltage, channel use and temperature
+  over the session, and you can **export a node's track to GPX or CSV**.
+
 ## 0.7.0-beta — 2026-12-12
 
 - **The map is now a live view.** It shows nodes that are currently transmitting plus

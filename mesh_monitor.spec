@@ -3,7 +3,8 @@
 import sys
 from PyInstaller.utils.hooks import collect_all, collect_submodules
 
-datas = [("oui.txt", "."), ("assets/icon_256.png", "assets")]   # OUI table + runtime window icon
+datas = [("oui.txt", "."), ("CHANGELOG.md", "."),               # OUI table + What's-new source
+         ("assets/icon_256.png", "assets")]                     # runtime window icon
 binaries = []
 hiddenimports = collect_submodules("google.protobuf")
 

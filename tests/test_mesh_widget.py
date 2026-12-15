@@ -588,6 +588,198 @@ class Search(unittest.TestCase):
         self.assertEqual(by_id.get("!02ed677c"), 1)  # still pinged, on its channel
 
 
+class EmojiChat(unittest.TestCase):
+    """Chat emoji sizing/naming: splitting runs, grapheme grouping, and the hover-tooltip names.
+    No window or radio needed — these are the module-level helpers insert_rich/_emoji_under use."""
+
+    def test_clusters_split_text_and_emoji(self):
+        segs = mw.emoji_clusters("ok 👍 go")
+        self.assertEqual(segs, [("ok ", False), ("👍", True), (" go", False)])
+
+    def test_plain_text_is_one_run(self):
+        self.assertEqual(mw.emoji_clusters("no emoji here"), [("no emoji here", False)])
+
+    def test_each_emoji_is_its_own_cluster(self):
+        # adjacent emoji split into separate clusters (so each can be named)
+        self.assertEqual(mw.emoji_clusters("👍🔥"), [("👍", True), ("🔥", True)])
+
+    def test_variation_selector_and_zwj_stay_in_one_cluster(self):
+        self.assertEqual(mw.emoji_clusters("❤️"), [("❤️", True)])               # base + VS16
+        self.assertEqual(mw.emoji_clusters("👨‍👩‍👧"), [("👨‍👩‍👧", True)])      # ZWJ family = one grapheme
+
+    def test_arrows_and_dots_are_not_enlarged(self):
+        # traceroute uses "→" and the status dot is "●"; neither should be treated as emoji
+        self.assertEqual(mw.emoji_clusters("you → Hub"), [("you → Hub", False)])
+        self.assertFalse(any(e for _, e in mw.emoji_clusters("● online")))
+
+    def test_names_are_friendly(self):
+        self.assertEqual(mw.emoji_name("👍"), "Thumbs up")
+        self.assertEqual(mw.emoji_name("❤️"), "Heart")
+        self.assertEqual(mw.emoji_name("🔥"), "Fire")
+
+    def test_unknown_emoji_falls_back_to_unicode_name(self):
+        name = mw.emoji_name("🦆")  # not in the friendly table
+        self.assertTrue(name and name != "Emoji")
+        self.assertEqual(name, name.title())  # title-cased, not SHOUTING
+
+    def test_insert_rich_tags_only_emoji(self):
+        import tkinter as tk
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("no display")
+        try:
+            root.withdraw()
+            txt = tk.Text(root)
+            txt.tag_configure("emoji", font=mw.EMOJI_FONT)
+            mw.insert_rich(txt, "hi 👍", ("who",))
+            # the emoji carries both the base tag and the enlarging 'emoji' tag; the words don't
+            self.assertIn("emoji", txt.tag_names("1.4"))
+            self.assertNotIn("emoji", txt.tag_names("1.0"))
+            self.assertIn("who", txt.tag_names("1.0"))
+        finally:
+            root.destroy()
+
+    def test_clickable_node_names(self):
+        import tkinter as tk, types
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            self.skipTest("no display")
+        try:
+            root.withdraw()
+            app = types.SimpleNamespace()
+            app.setup_emoji = mw.App.setup_emoji.__get__(app)
+            app._insert_name = mw.App._insert_name.__get__(app)
+            app.render_segments = mw.App.render_segments.__get__(app)
+            app._emoji_tip = lambda *a: None
+            app._hide_emoji_tip = lambda *a: None
+            app._emoji_under = lambda *a: None
+            app._open_nodelink = lambda *a: None
+            txt = tk.Text(root)
+            app.setup_emoji(txt)
+            # a received message: the sender name must become a clickable node link to its id
+            m = {"from": "Hub", "fid": "!7321ed96", "to": "Everyone", "text": "hi"}
+            segs = [("12:00  ", "time"), ("Hub", "who"), (": hi\n", None)]
+            app.render_segments(txt, segs, "m1", m)
+            start = txt.search("Hub", "1.0")
+            tags = txt.tag_names(start)
+            self.assertIn("nodelink", tags)
+            self.assertIn("nid_!7321ed96", tags)
+            # my own outgoing name ("Me") is NOT a link
+            m2 = {"from": "Me", "mine": True, "to": "Everyone", "text": "yo"}
+            txt.delete("1.0", "end")
+            app.render_segments(txt, [("Me", "me"), (": yo\n", None)], "m2", m2)
+            self.assertNotIn("nodelink", txt.tag_names(txt.search("Me", "1.0")))
+            # a name that is not a real node id gets no link
+            txt.delete("1.0", "end")
+            app._insert_name(txt, "Stranger", ("who",), "name:Stranger")
+            self.assertNotIn("nodelink", txt.tag_names("1.0"))
+        finally:
+            root.destroy()
+
+
+class MeshFeatures(unittest.TestCase):
+    """New Meshtastic-client features: preset/channel labelling, telemetry capture, traceroute,
+    reply targeting and track export — all exercised without a window or a radio."""
+
+    def iface(self):
+        lora = types.SimpleNamespace(use_preset=True, modem_preset=0, region=1, hop_limit=3)  # LONG_FAST / US
+        channels = [types.SimpleNamespace(role=1, settings=types.SimpleNamespace(name="", psk=b"\x01")),
+                    types.SimpleNamespace(role=2, settings=types.SimpleNamespace(name="DroneAlert", psk=b""))]
+        ln = types.SimpleNamespace(localConfig=types.SimpleNamespace(lora=lora), channels=channels)
+        return types.SimpleNamespace(localNode=ln, nodes={})
+
+    def app(self, iface=None):
+        a = types.SimpleNamespace(iface=iface, telemetry={}, latest_metrics={}, history={}, notes=[],
+                                  root=object())
+        a.note = lambda text, tag="me": a.notes.append(text)
+        a.preset_name = lambda: mw.App.preset_name(a)
+        a.channel_list = lambda: mw.App.channel_list(a)
+        a.channel_index = lambda name: mw.App.channel_index(a, name)
+        a.name = lambda nid: {"!02ed677c": "Hub", "!aabbccdd": "Mid"}.get(nid, nid)
+        return a
+
+    def test_psk_desc(self):
+        self.assertEqual(mw.App.psk_desc(b""), "none")
+        self.assertEqual(mw.App.psk_desc(b"\x01"), "default")
+        self.assertEqual(mw.App.psk_desc(b"\x00" * 16), "AES128")
+        self.assertEqual(mw.App.psk_desc(b"\x00" * 32), "AES256")
+
+    def test_preset_and_primary_label(self):
+        a = self.app(self.iface())
+        self.assertEqual(mw.App.preset_name(a), "LongFast")
+        # an unnamed primary is labelled by its preset; a named secondary keeps its name
+        self.assertEqual(mw.App.channel_list(a), [(0, "LongFast"), (1, "DroneAlert")])
+        self.assertEqual(mw.App.primary_label(a), "LongFast")
+
+    def test_preset_none_when_custom(self):
+        iface = self.iface()
+        iface.localNode.localConfig.lora.use_preset = False
+        a = self.app(iface)
+        self.assertIsNone(mw.App.preset_name(a))
+        self.assertEqual(mw.App.channel_list(a)[0], (0, "Primary"))  # falls back without a preset
+
+    def test_capture_telemetry(self):
+        a = self.app()
+        dec = {"telemetry": {"time": 123, "deviceMetrics": {"batteryLevel": 80, "voltage": 4.0},
+                             "airQualityMetrics": {"co2": 500}, "localStats": {"numOnlineNodes": 7}}}
+        mw.App.capture_telemetry(a, "!02ed677c", dec)
+        self.assertEqual(a.latest_metrics["!02ed677c"]["co2"], 500)
+        self.assertEqual(a.latest_metrics["!02ed677c"]["batteryLevel"], 80)
+        self.assertEqual(len(a.telemetry["!02ed677c"]), 1)
+        mw.App.capture_telemetry(a, "!02ed677c", {"telemetry": {"deviceMetrics": {"batteryLevel": 79}}})
+        self.assertEqual(len(a.telemetry["!02ed677c"]), 2)  # second sample appended
+
+    def test_capture_telemetry_ignores_empty(self):
+        a = self.app()
+        mw.App.capture_telemetry(a, "!x", {"telemetry": {}})
+        self.assertNotIn("!x", a.telemetry)
+
+    def test_msg_target(self):
+        a = self.app(self.iface())
+        self.assertEqual(mw.App._msg_target(a, {"to": "Everyone", "ch": "DroneAlert"}), ("^all", 1))
+        self.assertEqual(mw.App._msg_target(a, {"to": "Someone", "mine": True, "tid": "!02ed677c"}),
+                         ("!02ed677c", 0))
+        self.assertEqual(mw.App._msg_target(a, {"to": "Me", "fid": "!aabbccdd"}), ("!aabbccdd", 0))
+
+    def test_traceroute_formatting(self):
+        a = self.app()
+        mw.App.show_traceroute(a, {"fromId": "!02ed677c"}, {"traceroute": {"route": [0xAABBCCDD]}})
+        self.assertEqual(a.notes[-1], "Traceroute to Hub: you → Mid → Hub")
+        mw.App.show_traceroute(a, {"fromId": "!02ed677c"}, {"traceroute": {}})
+        self.assertIn("direct", a.notes[-1])
+
+    def test_export_track(self):
+        a = self.app()
+        a.history = {"!02ed677c": {"name": "Hub", "track": [[41.9, -79.9, 1000.0], [41.91, -79.95, 1100.0]]}}
+        with tempfile.TemporaryDirectory() as d:
+            gpx = os.path.join(d, "t.gpx")
+            csv = os.path.join(d, "t.csv")
+            with mock.patch.object(mw.filedialog, "asksaveasfilename", return_value=gpx):
+                mw.App.export_track(a, "!02ed677c")
+            with mock.patch.object(mw.filedialog, "asksaveasfilename", return_value=csv):
+                mw.App.export_track(a, "!02ed677c")
+            gpx_text = open(gpx, encoding="utf-8").read()
+            csv_text = open(csv, encoding="utf-8").read()
+        self.assertIn("<trkpt lat=\"41.900000\" lon=\"-79.900000\"", gpx_text)
+        self.assertEqual(gpx_text.count("<trkpt"), 2)
+        self.assertIn("time,lat,lon", csv_text)
+        self.assertEqual(len(csv_text.strip().splitlines()), 3)  # header + 2 points
+
+    def test_export_track_none(self):
+        a = self.app()
+        a.history = {"!x": {"name": "Empty"}}
+        mw.App.export_track(a, "!x")
+        self.assertTrue(any("No recorded track" in n for n in a.notes))
+
+    def test_whatsnew_notes_matches_current_version(self):
+        # the 'What's new' popup pulls exactly this version's CHANGELOG section (and stops before the next)
+        notes = mw.App.whatsnew_notes(types.SimpleNamespace())
+        self.assertTrue(notes.startswith("## " + mw.VERSION), notes[:40])
+        self.assertNotIn("\n## ", notes.rstrip())  # only one version heading — didn't bleed into older ones
+
+
 # ---------------------------------------------------------------- map tile engine (no window needed)
 @unittest.skipUnless(mw.tkintermapview, "map library not installed")
 class TileEngine(unittest.TestCase):

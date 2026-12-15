@@ -91,15 +91,25 @@ Ok "Build present: $exe"
 # ---------------------------------------------------------------- 3. installer
 Step "Build the Windows installer (Inno Setup)"
 
-$iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
-if (-not (Test-Path $iscc)) {
+function Find-Iscc {
+    # winget may install Inno Setup machine-wide (Program Files) OR per-user (LocalAppData\Programs),
+    # so check all of them, then fall back to anything on PATH.
+    foreach ($c in @("${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe",
+                     "$env:ProgramFiles\Inno Setup 6\ISCC.exe",
+                     "$env:LOCALAPPDATA\Programs\Inno Setup 6\ISCC.exe")) {
+        if ($c -and (Test-Path $c)) { return $c }
+    }
+    $cmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+$iscc = Find-Iscc
+if (-not $iscc) {
     Write-Host "    Inno Setup not found - installing via winget..." -ForegroundColor Yellow
     winget install --id JRSoftware.InnoSetup --silent --accept-package-agreements --accept-source-agreements
-    $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
-    if (-not (Test-Path $iscc)) { $iscc = "$env:ProgramFiles\Inno Setup 6\ISCC.exe" }
+    $iscc = Find-Iscc
 }
-if (-not (Test-Path $iscc)) {
+if (-not $iscc) {
     Die "Inno Setup (ISCC.exe) still not found. Install it from https://jrsoftware.org/isdl.php and re-run."
 }
 Ok "ISCC: $iscc"
@@ -147,17 +157,35 @@ if ($hasOrigin) {
 Step "Create / update pre-release v$Version"
 $tag = "v$Version"
 
-$notes = if (Test-Path "CHANGELOG.md") { "--notes-file CHANGELOG.md" } else { '--notes "Alpha release."' }
+# Release notes = ONLY this version's section from CHANGELOG.md (the in-app updater shows this exact
+# text as "What's new"). Extract from "## <version>" to the next "## " heading. Fall back gracefully.
+$notesFile = Join-Path $root "dist\release-notes-$Version.md"
+$section = $null
+if (Test-Path "CHANGELOG.md") {
+    $changelog = Get-Content "CHANGELOG.md" -Raw
+    $escaped = [regex]::Escape($Version)
+    $m = [regex]::Match($changelog, "(?ms)^##\s+$escaped\b.*?(?=^##\s+|\z)")
+    if ($m.Success) { $section = $m.Value.Trim() }
+}
+if (-not $section) {
+    Write-Host "    [warn] No CHANGELOG section found for $Version - using a placeholder note." -ForegroundColor Yellow
+    $section = "Central Finite Curve $Version."
+}
+# Write UTF-8 WITHOUT a BOM: Set-Content -Encoding utf8 adds a BOM on PS 5.1, which would show as a
+# stray character at the top of the GitHub release body.
+[System.IO.File]::WriteAllText($notesFile, $section, (New-Object System.Text.UTF8Encoding($false)))
+Ok "Release notes prepared from CHANGELOG ($($section.Length) chars): $notesFile"
 
 gh release view $tag 1>$null 2>$null
 if ($LASTEXITCODE -eq 0) {
-    Ok "Release $tag exists - uploading assets (clobber)"
+    Ok "Release $tag exists - updating notes + uploading assets (clobber)"
+    gh release edit $tag --notes-file $notesFile
+    if ($LASTEXITCODE -ne 0) { Die "Updating release notes failed." }
     gh release upload $tag $setup $zip --clobber
     if ($LASTEXITCODE -ne 0) { Die "Asset upload failed." }
 } else {
     # Creates the tag at current HEAD and the pre-release in one go.
-    $cmd = "gh release create $tag `"$setup`" `"$zip`" --prerelease --title `"Central Finite Curve $Version`" $notes"
-    Invoke-Expression $cmd
+    gh release create $tag "$setup" "$zip" --prerelease --title "Central Finite Curve $Version" --notes-file $notesFile
     if ($LASTEXITCODE -ne 0) { Die "gh release create failed." }
     Ok "Pre-release $tag created with installer + zip attached"
 }

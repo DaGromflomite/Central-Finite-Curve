@@ -28,8 +28,9 @@ import tempfile
 import queue
 import threading
 import time
+import unicodedata
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 try:
     import winsound  # Windows only
 except ImportError:
@@ -83,6 +84,7 @@ AIRSPACE_PATH = os.path.join(DATA_DIR, "airspace-cache.json")  # FAA zones near 
 DEBUG_LOG = os.path.join(DATA_DIR, "mesh_widget.log")  # errors and health, for debugging during testing
 # oui.txt ships inside the app bundle (read-only), so it comes from the bundle, not the data folder.
 OUI_PATH = os.path.join(getattr(sys, "_MEIPASS", HERE), "oui.txt")  # IEEE OUI table: MAC -> manufacturer
+CHANGELOG_PATH = os.path.join(getattr(sys, "_MEIPASS", HERE), "CHANGELOG.md")  # for the What's new popup
 FLIGHTS_DIR = os.path.join(DATA_DIR, "flights")        # saved drone flight logs + map snapshots
 
 
@@ -90,7 +92,7 @@ def asset_path(name):
     """Path to a bundled asset (icons), working from source and from a PyInstaller build."""
     base = getattr(sys, "_MEIPASS", HERE)
     return os.path.join(base, "assets", name)
-VERSION = "0.7.0-beta"
+VERSION = "0.8.0-beta"
 HEALTH_SECS = 600   # how often a health line (memory, CPU, nodes) goes into the log
 DEMO = False        # --demo: made-up nodes instead of a radio, with its own files (see enable_demo)
 log = logging.getLogger("centralfinitecurve")
@@ -329,6 +331,98 @@ MSG_PANELS = (("dm", "DIRECT MESSAGES", 380, "always"), ("drone", "DRONE DETECT"
               ("chan", "CHANNEL TRAFFIC", 380, "always"))
 DRONE_BANNER_SECS = 300  # the red banner hides 5 min after the last drone ping
 MSG_PANEL_LINES = 1000  # lines kept per panel (the full log stays in messages.jsonl)
+REACT_EMOJIS = ["👍", "👎", "❤️", "😂", "‼️", "❓", "👀", "🔥"]  # tapback choices on the message menu
+QUICK_CHATS = ["👍", "On my way", "ACK", "👀", "❓"]            # one-tap canned messages by the send bar
+EMOJI_FONT = ("Segoe UI Emoji", 15)  # emoji in chat render at this size instead of the 9pt body text
+
+# Friendly names for the emoji people actually use in the app, so a hover tooltip reads cleanly
+# ("Thumbs up") instead of the raw Unicode name ("Thumbs Up Sign"). Unknown emoji fall back to the
+# Unicode name, title-cased.
+EMOJI_NAMES = {
+    "👍": "Thumbs up", "👎": "Thumbs down", "❤️": "Heart", "❤": "Heart", "😂": "Laughing",
+    "‼️": "Double exclamation", "‼": "Double exclamation", "⁉️": "Exclamation question",
+    "❓": "Question", "❔": "Question", "❗": "Exclamation", "👀": "Eyes", "🔥": "Fire",
+    "📡": "Antenna", "🔋": "Battery", "✅": "Check", "✔️": "Check", "❌": "Cross", "📌": "Pin",
+    "🔔": "Bell", "⭐": "Star", "🚁": "Helicopter", "✈️": "Airplane", "🛩️": "Small plane",
+    "📍": "Round pin", "🙏": "Thanks", "😀": "Grinning", "🙂": "Smile", "😢": "Crying", "🎉": "Party",
+}
+# Codepoints that attach to the emoji before them (variation selectors, ZWJ, keycap combiner).
+_EMOJI_JOIN = {0x200D, 0xFE0E, 0xFE0F, 0x20E3}
+
+
+def _is_emoji_base(cp):
+    """True for codepoints that start a displayable emoji. Deliberately excludes plain arrows
+    (U+2190–U+21FF) and geometric shapes (U+25xx) so text like 'you → Hub' and the '●' status
+    dot are NOT enlarged — only real pictographs are."""
+    return (0x1F000 <= cp <= 0x1FAFF          # emoticons, pictographs, transport, supplemental, symbols
+            or 0x1F1E6 <= cp <= 0x1F1FF        # regional-indicator letters (flags)
+            or 0x2600 <= cp <= 0x27BF          # misc symbols + dingbats (✅ ❤ ❓ ★ …)
+            or 0x2300 <= cp <= 0x23FF          # technical (⌚ ⏰ ⏳ …)
+            or cp in (0x203C, 0x2049, 0x2122, 0x2139, 0x2B50, 0x2B55, 0x2B1B, 0x2B1C,
+                      0x3030, 0x303D, 0x3297, 0x3299, 0x00A9, 0x00AE))
+
+
+def _is_skin_tone(cp):
+    return 0x1F3FB <= cp <= 0x1F3FF
+
+
+def emoji_clusters(text):
+    """Split text into (segment, is_emoji) runs, each emoji grapheme (base + any skin tone,
+    variation selectors and ZWJ-joined parts) kept as one cluster so it can be enlarged and named."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        if _is_emoji_base(ord(text[i])):
+            j = i + 1
+            while j < n:
+                c = ord(text[j])
+                if c in _EMOJI_JOIN or _is_skin_tone(c):
+                    j += 1
+                elif ord(text[j - 1]) == 0x200D and (_is_emoji_base(c) or _is_skin_tone(c)):
+                    j += 1  # the char after a ZWJ joins the sequence (👨‍👩‍👧, 🧑‍🚀 …)
+                else:
+                    break
+            out.append((text[i:j], True))
+            i = j
+        else:
+            j = i + 1
+            while j < n and not _is_emoji_base(ord(text[j])):
+                j += 1
+            out.append((text[i:j], False))
+            i = j
+    return out
+
+
+def emoji_name(cluster):
+    """A short, human name for one emoji cluster, for the hover tooltip."""
+    if cluster in EMOJI_NAMES:
+        return EMOJI_NAMES[cluster]
+    bare = cluster.replace("️", "").replace("︎", "")
+    if bare in EMOJI_NAMES:
+        return EMOJI_NAMES[bare]
+    parts = []
+    for ch in cluster:
+        cp = ord(ch)
+        if cp in _EMOJI_JOIN or _is_skin_tone(cp):
+            continue
+        try:
+            parts.append(unicodedata.name(ch).title())
+        except ValueError:
+            pass
+    return " + ".join(parts) if parts else "Emoji"
+
+
+def insert_rich(txt, text, base_tags=()):
+    """Insert text into a tk.Text, tagging emoji with 'emoji' (a larger font) so they read clearly
+    in the chat. base_tags (a tag name or tuple of them) is applied to every character."""
+    if isinstance(base_tags, str):
+        base_tags = (base_tags,)
+    base_tags = tuple(t for t in base_tags if t)
+    for seg, is_emoji in emoji_clusters(text):
+        txt.insert("end", seg, base_tags + ("emoji",) if is_emoji else base_tags)
+TELEMETRY_KEEP = 500  # telemetry samples kept per node this session, for the node-card charts
+SPARK_SERIES = (("batteryLevel", "Batt", "{:.0f}%"), ("voltage", "Volt", "{:.2f}V"),
+                ("channelUtilization", "ChUtil", "{:.0f}%"), ("airUtilTx", "AirTX", "{:.0f}%"),
+                ("temperature", "Temp", "{:.1f}°"))  # which telemetry the node card sparklines chart
 # Map "Show" choices: which radio-heard nodes get a pin, by when we last heard them.
 # "now" = the Active window (no grey pins); None = every node we've ever heard.
 MAP_SEEN = ((3600, "Live (active in the last hour)"),
@@ -1668,6 +1762,62 @@ class SidePanel(tk.Frame):
         self.destroy()
 
 
+class Tooltip:
+    """A small floating label that names a control when you hover over it. Attach with
+    Tooltip(widget, "text"); it cleans up after itself when the widget goes away."""
+
+    def __init__(self, widget, text, delay=450):
+        self.widget, self.text, self.delay = widget, text, delay
+        self.tip = self.after_id = None
+        widget.bind("<Enter>", self._schedule, add="+")
+        widget.bind("<Leave>", self._hide, add="+")
+        widget.bind("<ButtonPress>", self._hide, add="+")
+        widget.bind("<Destroy>", self._hide, add="+")
+
+    def _schedule(self, _=None):
+        self._cancel()
+        try:
+            self.after_id = self.widget.after(self.delay, self._show)
+        except tk.TclError:
+            pass
+
+    def _cancel(self):
+        if self.after_id:
+            try:
+                self.widget.after_cancel(self.after_id)
+            except tk.TclError:
+                pass
+            self.after_id = None
+
+    def _show(self):
+        if self.tip or not self.text:
+            return
+        try:
+            x = self.widget.winfo_rootx() + self.widget.winfo_width() // 2
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+        except tk.TclError:
+            return
+        self.tip = tw = tk.Toplevel(self.widget)
+        tw.wm_overrideredirect(True)
+        tw.wm_attributes("-topmost", True)
+        tk.Label(tw, text=self.text, bg=PANEL, fg=FG, relief="solid", bd=1,
+                 font=("Segoe UI", 8), padx=6, pady=2).pack()
+        tw.update_idletasks()
+        # nudge left if it would spill off the right screen edge (toolbar icons sit near it)
+        if x + tw.winfo_width() > tw.winfo_screenwidth():
+            x = tw.winfo_screenwidth() - tw.winfo_width() - 6
+        tw.wm_geometry(f"+{max(0, x)}+{y}")
+
+    def _hide(self, _=None):
+        self._cancel()
+        if self.tip:
+            try:
+                self.tip.destroy()
+            except tk.TclError:
+                pass
+            self.tip = None
+
+
 class App:
     def __init__(self, root):
         self.root = root
@@ -1675,6 +1825,7 @@ class App:
         self.names_on = bool(self.cfg.get("map_labels", True))  # map node/aircraft name text on/off
         self._side = None   # the single open side-panel drawer, if any
         self.update_info = None  # set when a newer GitHub release is found
+        self._etip = None  # reused floating tooltip that names the emoji under the pointer in chat
         self.q = queue.Queue()
         self.iface = None
         self.connecting = False
@@ -1689,6 +1840,8 @@ class App:
         self.push = PhonePush(url) if url and not DEMO else None  # messages on push_channel go to the phone
         self.rssi = {}        # node id -> last RSSI we measured
         self.heard = {}       # node id -> (time, snr) of the last packet we got from it
+        self.telemetry = {}   # node id -> deque[(t, {metric: value})] captured this session, for charts
+        self.latest_metrics = {}  # node id -> latest flat metrics dict (air quality / power / local stats)
         self.pending = {}     # packet id -> (recipient name, time sent), waiting for an ACK
         self.pending_nid = {} # packet id -> recipient node id, for follow-ups such as fetching a missing key
         self.drone_seen = {}  # drone MAC -> latest ping, pilot, detectors that heard it (see note_drone_ping)
@@ -1774,6 +1927,13 @@ class App:
             self.root.after(8000, self.check_update)
         self.root.after(200, self.pump)
         self.root.after(500, self.tick)
+        # After an update (the stored version differs from this build), show what's new once.
+        # First-ever run stores the version silently so new users aren't shown a changelog.
+        if self.cfg.get("seen_version") not in (None, VERSION) and not DEMO:
+            self.root.after(1500, self.show_whatsnew)
+        if self.cfg.get("seen_version") != VERSION:
+            self.cfg["seen_version"] = VERSION
+            save_cfg(self.cfg)
         # Start the background transient-node discovery loop (first run shortly
         # after startup, then every auto_search_secs).
         self._schedule_auto_search(15)
@@ -1789,6 +1949,7 @@ class App:
             pystray.MenuItem("Settings", act("settings")),
             pystray.MenuItem("Clear messages", act("clear")),
             pystray.MenuItem("Check for updates", act("update")),
+            pystray.MenuItem("What's new", act("whatsnew")),
             pystray.MenuItem("Send feedback", act("feedback")),
             pystray.Menu.SEPARATOR,
             pystray.MenuItem("Quit Central Finite Curve", act("quit")))
@@ -1820,6 +1981,9 @@ class App:
         elif action == "update":
             self.show()
             self.apply_update() if getattr(self, "update_info", None) else self.check_update(manual=True)
+        elif action == "whatsnew":
+            self.show()
+            self.show_whatsnew()
         elif action == "quit":
             self.quit()
 
@@ -1938,16 +2102,24 @@ class App:
                   font=("Segoe UI", 9), bd=0, pady=4)
         self.fs_btn = tk.Button(top, text="⛶", command=self.toggle_fullscreen, padx=8, **tb)
         self.fs_btn.pack(side="right", padx=2)
-        for text, cmd in (("⚙", self.open_settings), ("📌", self.toggle_top)):
-            tk.Button(top, text=text, command=cmd, padx=8, **tb).pack(side="right", padx=2)
+        Tooltip(self.fs_btn, "Full screen (F11)")
+        for text, cmd, tip in (("⚙", self.open_settings, "Settings"),
+                               ("📡", self.open_radio, "Radio settings · name, region, preset, channels"),
+                               ("📌", self.toggle_top, "Keep window on top")):
+            b = tk.Button(top, text=text, command=cmd, padx=8, **tb)
+            b.pack(side="right", padx=2)
+            Tooltip(b, tip)
         self.pause_btn = tk.Button(top, text="Pause", command=self.toggle_pause, padx=12, **tb)
         self.pause_btn.pack(side="right", padx=2)
+        Tooltip(self.pause_btn, "Pause / resume reading the radio")
         # redraw the lists now and actively ping quiet nodes (e.g. the drone detector) so they check in
         self.search_btn = tk.Button(top, text="Search", command=self.search_now, padx=12, **tb)
         self.search_btn.pack(side="right", padx=2)
+        Tooltip(self.search_btn, "Ping quiet nodes now so they check in")
         # force a clean reconnect: for a hung/stale link, or an immediate retry after replugging
         self.reconnect_btn = tk.Button(top, text="Reconnect", command=self.reconnect, padx=12, **tb)
         self.reconnect_btn.pack(side="right", padx=2)
+        Tooltip(self.reconnect_btn, "Force a clean reconnect to the radio")
 
         self.info = tk.Label(self.root, text="", fg=DIM, bg=BG, anchor="w", justify="left",
                              font=("Segoe UI", 9))
@@ -1975,6 +2147,7 @@ class App:
         self.size_grip.bind("<Double-Button-1>", self.grip_reset)
         self.size_grip.bind("<Enter>", lambda e: self.size_grip.config(fg=ACCENT))
         self.size_grip.bind("<Leave>", lambda e: self.size_grip.config(fg=DIM))
+        Tooltip(self.size_grip, "Drag to resize the map · double-click to reset")
 
         def make_tree(cols, labels, widths):
             frame = tk.Frame(self.tabs, bg=PANEL)
@@ -2027,6 +2200,8 @@ class App:
             self._move_job = None
             self.acc_polys = {}
             self.trail_paths = {}  # node id -> (map path obj, cache key) for movement trails
+            self.waypoints = {}    # waypoint id -> dict(name, desc, lat, lon, expire, from)
+            self.wp_markers = {}   # waypoint id -> map marker
             self.last_me = (None, {})
             self.info_win = None
 
@@ -2036,6 +2211,8 @@ class App:
             self.as_var = tk.BooleanVar(value=bool(self.cfg.get("airspace_on", False)))
             self.names_var = tk.BooleanVar(value=self.names_on)
             self.trails_var = tk.BooleanVar(value=bool(self.cfg.get("trails_on", False)))
+            self.precision_on = bool(self.cfg.get("precision_circles", True))
+            self.circles_var = tk.BooleanVar(value=self.precision_on)
             toolbar = tk.Frame(f3, bg=BG)
             toolbar.pack(side="top", fill="x")
             row1 = tk.Frame(toolbar, bg=BG)
@@ -2063,6 +2240,7 @@ class App:
             layer(row2, "Airspace", self.as_var, self.toggle_airspace, "#4fb3ff").pack(side="left", padx=2)
             layer(row2, "Names", self.names_var, self.toggle_names, FG).pack(side="left", padx=2)
             layer(row2, "Trails", self.trails_var, self.toggle_trails, TRAIL).pack(side="left", padx=2)
+            layer(row2, "Circles", self.circles_var, self.toggle_circles, ONLINE).pack(side="left", padx=2)
             self.filter_btn = tk.Button(row2, text=self.map_filter, width=9, command=self.cycle_filter, **tbtn)
             self.filter_btn.pack(side="right", padx=2)
             tk.Label(row2, text="show:", bg=BG, fg=DIM, font=("Segoe UI", 8)).pack(side="right", padx=(6, 2))
@@ -2076,6 +2254,11 @@ class App:
             self.map.set_zoom(10 if self.home() else 2)
             self.map.pack(fill="both", expand=True)
             self.map.on_move = self._on_map_move  # internet nodes follow where you pan (debounced)
+            try:  # right-click the map to drop a shared waypoint everyone on the channel sees
+                self.map.add_right_click_menu_command(label="Add waypoint here",
+                                                      command=self.add_waypoint_at, pass_coords=True)
+            except Exception:
+                log.warning("map right-click menu not available", exc_info=True)
 
             # zoom slider overlaid on the left of the map (top = closer in)
             self.zoom_var = tk.IntVar(value=10)
@@ -2101,13 +2284,18 @@ class App:
             btn = dict(bg=PANEL, fg=FG, relief="flat", activebackground=HOVER, font=("Segoe UI", 9))
             bar = tk.Frame(f3, bg=BG)
             bar.place(in_=self.map, relx=0.5, rely=1.0, y=-6, anchor="s")
-            tk.Button(bar, text="◀", width=3, command=lambda: self.cycle_map(-1), **btn).pack(side="left")
+            prev_btn = tk.Button(bar, text="◀", width=3, command=lambda: self.cycle_map(-1), **btn)
+            prev_btn.pack(side="left")
+            Tooltip(prev_btn, "Previous node on the map")
             self.cycle_lbl = tk.Label(bar, text="no nodes on map", bg=BG, fg=DIM, width=46,
                                       font=("Segoe UI", 9))
             self.cycle_lbl.pack(side="left", padx=4)
             self.cycle_nid = None  # node shown in the bar; clicking the bar opens its info card
             self.cycle_lbl.bind("<Button-1>", lambda e: self.cycle_nid and self.show_node_info(self.cycle_nid))
-            tk.Button(bar, text="▶", width=3, command=lambda: self.cycle_map(1), **btn).pack(side="left")
+            Tooltip(self.cycle_lbl, "Step through nodes on the map · click to open the shown node")
+            next_btn = tk.Button(bar, text="▶", width=3, command=lambda: self.cycle_map(1), **btn)
+            next_btn.pack(side="left")
+            Tooltip(next_btn, "Next node on the map")
 
             if self.cfg.get("airspace_on"):
                 self.root.after(1500, self.draw_airspace)
@@ -2169,11 +2357,24 @@ class App:
                                 "lines": collections.deque(maxlen=MSG_PANEL_LINES)}
         self.msgs = self.panels["dm"]["texts"][0]
 
+        quick = tk.Frame(self.root, bg=BG)
+        quick.pack(fill="x", padx=8)
+        qbtn = dict(bg=PANEL, fg=FG, relief="flat", activebackground=HOVER, font=("Segoe UI", 9), bd=0, padx=6)
+        for label in self.cfg.get("quick_chats", QUICK_CHATS):
+            tk.Button(quick, text=label, command=lambda t=label: self.quick_send(t), **qbtn).pack(
+                side="left", padx=2, pady=(0, 2))
+        tk.Button(quick, text="🔔 Bell", command=self.send_bell, **qbtn).pack(side="left", padx=2, pady=(0, 2))
+
         bottom = tk.Frame(self.root, bg=BG)
         bottom.pack(fill="x", padx=8, pady=8)
         self.dest = ttk.Combobox(bottom, state="readonly", width=26, values=["Everyone"])
         self.dest.set("Everyone")
         self.dest.pack(side="left")
+        self.dest.bind("<<ComboboxSelected>>", lambda e: self.update_bcast_hint())
+        # Tells you what "Everyone" actually means on this radio: the primary channel's name,
+        # which for a default radio is the public "LongFast" channel.
+        self.bcast_hint = tk.Label(bottom, text="", bg=BG, fg=DIM, font=("Segoe UI", 8))
+        self.bcast_hint.pack(side="left", padx=(6, 0))
         self.entry = tk.Entry(bottom, bg=PANEL, fg=FG, insertbackground=FG, relief="flat")
         self.entry.pack(side="left", fill="x", expand=True, padx=6, ipady=3)
         self.entry.bind("<Return>", lambda e: self.send())
@@ -2189,13 +2390,106 @@ class App:
         self.tray_color = color
         self.update_tray()
 
-    @staticmethod
-    def make_msg_text(parent, height, width):
+    def make_msg_text(self, parent, height, width):
         txt = tk.Text(parent, bg=PANEL, fg=FG, relief="flat", wrap="word", font=("Segoe UI", 9),
                       state="disabled", height=height, width=width, padx=4, pady=2)
         for tag, colour in (("time", DIM), ("who", ACCENT), ("dm", WARN), ("me", GOOD), ("bad", BAD)):
             txt.tag_configure(tag, foreground=colour)
+        self.setup_emoji(txt)
         return txt
+
+    def setup_emoji(self, txt):
+        """Enlarge emoji in a message Text widget and show a floating tooltip naming the one
+        under the pointer. Also make node names clickable (they open the node's card). Safe to
+        call on any of the message panels or in-card chat boxes."""
+        txt.tag_configure("emoji", font=EMOJI_FONT)
+        txt.tag_bind("emoji", "<Enter>", lambda e, t=txt: self._emoji_tip(t, e))
+        txt.tag_bind("emoji", "<Motion>", lambda e, t=txt: self._emoji_tip(t, e))
+        txt.tag_bind("emoji", "<Leave>", lambda e: self._hide_emoji_tip())
+        txt.tag_configure("nodelink", underline=True)
+        txt.tag_bind("nodelink", "<Enter>", lambda e, t=txt: t.config(cursor="hand2"))
+        txt.tag_bind("nodelink", "<Leave>", lambda e, t=txt: t.config(cursor=""))
+        txt.tag_bind("nodelink", "<Button-1>", lambda e, t=txt: self._open_nodelink(t, e))
+
+    def _insert_name(self, txt, name, base_tags, nid):
+        """Insert a node's name, clickable (opens its card) when nid is a real node id. The name may
+        itself contain emoji, so it still goes through insert_rich for sizing."""
+        if isinstance(base_tags, str):
+            base_tags = (base_tags,)
+        base_tags = tuple(t for t in base_tags if t)
+        if nid and re.fullmatch(r"![0-9a-f]{8}", str(nid)):
+            base_tags = base_tags + ("nodelink", f"nid_{nid}")
+        insert_rich(txt, name, base_tags)
+
+    def _open_nodelink(self, txt, event):
+        """A node name in chat was clicked: open that node's card."""
+        try:
+            idx = txt.index(f"@{event.x},{event.y}")
+        except tk.TclError:
+            return
+        for tg in txt.tag_names(idx):
+            if tg.startswith("nid_"):
+                self._hide_emoji_tip()
+                self.show_node_info(tg[4:])
+                return
+
+    def render_segments(self, txt, segments, mtag, m):
+        """Render one message line's [(text, tag)] segments into a panel Text, making the sender
+        and recipient names clickable. mtag ties the whole line to its message for right-click."""
+        for text, tag in segments:
+            base = (tag, mtag) if tag else (mtag,)
+            if m and tag in ("who", "me") and not m.get("mine"):
+                self._insert_name(txt, text, base, m.get("fid"))   # the sender's name
+            elif m and tag == "dm" and text.startswith(" → "):
+                txt.insert("end", " → ", base)                 # the " → " stays plain
+                self._insert_name(txt, text[3:], base, m.get("tid"))  # the recipient's name
+            else:
+                insert_rich(txt, text, base)
+
+    def _emoji_under(self, txt, x, y):
+        """Human name(s) for the emoji run under the (x, y) pixel in txt, or None."""
+        try:
+            idx = txt.index(f"@{x},{y}")
+            rng = txt.tag_prevrange("emoji", f"{idx}+1c")
+        except tk.TclError:
+            return None
+        if not rng:
+            return None
+        start, end = rng
+        if txt.compare(idx, "<", start) or txt.compare(idx, ">=", end):
+            return None
+        run = txt.get(start, end)  # tk handles the indices, so no surrogate/offset math here
+        names = [emoji_name(seg) for seg, is_emoji in emoji_clusters(run) if is_emoji]
+        return " + ".join(dict.fromkeys(names)) if names else None
+
+    def _emoji_tip(self, txt, event):
+        name = self._emoji_under(txt, event.x, event.y)
+        if not name:
+            self._hide_emoji_tip()
+            return
+        try:
+            x = txt.winfo_rootx() + event.x + 12
+            y = txt.winfo_rooty() + event.y + 18
+            if self._etip is None:
+                self._etip = tk.Toplevel(self.root)
+                self._etip.wm_overrideredirect(True)
+                self._etip.wm_attributes("-topmost", True)
+                self._etip_lbl = tk.Label(self._etip, bg=PANEL, fg=FG, relief="solid", bd=1,
+                                          font=("Segoe UI", 8), padx=6, pady=2)
+                self._etip_lbl.pack()
+            self._etip_lbl.config(text=name)
+            self._etip.update_idletasks()
+            self._etip.wm_geometry(f"+{x}+{y}")
+            self._etip.deiconify()
+        except tk.TclError:
+            self._etip = None
+
+    def _hide_emoji_tip(self):
+        if self._etip is not None:
+            try:
+                self._etip.withdraw()
+            except tk.TclError:
+                self._etip = None
 
     def bind_msg_menu(self, txt):
         txt.bind("<Button-3>", lambda e, t=txt: self.msg_menu(t, e))
@@ -2242,6 +2536,40 @@ class App:
         except tk.TclError:
             pass
 
+    def _msg_target(self, m):
+        """Where a reply/reaction to message m should go: (destinationId, channelIndex)."""
+        if m.get("to") == "Everyone":
+            return "^all", self.channel_index(m.get("ch") or "")
+        if m.get("mine"):
+            return m.get("tid") or "^all", 0
+        return m.get("fid") or "^all", 0
+
+    def send_reaction(self, m, emoji):
+        """Send an emoji reaction (tapback) to message m. Built at packet level because the library's
+        sendText/sendData don't expose the Data.emoji flag that marks a text packet as a reaction."""
+        if not self.iface or DEMO or not m.get("id"):
+            return
+        from meshtastic import mesh_pb2, portnums_pb2
+        dest, channel = self._msg_target(m)
+
+        def fn(iface):
+            pkt = mesh_pb2.MeshPacket()
+            pkt.channel = channel
+            pkt.decoded.payload = emoji.encode("utf-8")
+            pkt.decoded.portnum = portnums_pb2.PortNum.TEXT_MESSAGE_APP
+            pkt.decoded.emoji = 1
+            pkt.decoded.reply_id = m["id"]
+            pkt.id = iface._generatePacketId()
+            iface._sendPacket(pkt, dest, wantAck=False)
+        self.radio_do(f"Reacting {emoji}", fn, ok_msg=f"Reacted {emoji}")
+
+    def resend_msg(self, m):
+        """Re-send one of your own messages to the same recipient (after a delivery failure)."""
+        if not m.get("mine"):
+            return
+        dest, channel = self._msg_target(m)
+        self.send_text(m.get("text", ""), dest, channel=channel)
+
     def msg_menu(self, txt, event):
         mtag = next((t for t in txt.tag_names(f"@{event.x},{event.y}") if t.startswith("m") and t[1:].isdigit()), None)
         m = self.line_msgs.get(mtag)
@@ -2253,6 +2581,13 @@ class App:
         # Reply straight to whoever sent it (resolves the sender id -> node), for channel + direct messages
         if is_node and not m.get("mine"):
             menu.add_command(label=f"Reply to {name}"[:50], command=lambda: self.reply_to(peer, name))
+        if self.iface and not DEMO and m.get("id"):
+            react = tk.Menu(menu, tearoff=0, bg=PANEL, fg=FG, activebackground=ACCENT, activeforeground="#000")
+            for emoji in REACT_EMOJIS:
+                react.add_command(label=emoji, command=lambda e=emoji: self.send_reaction(m, e))
+            menu.add_cascade(label="React", menu=react)
+        if m.get("mine") and self.iface and not DEMO:
+            menu.add_command(label="Resend", command=lambda: self.resend_msg(m))
         menu.add_command(label="Delete this message", command=lambda: self.delete_msg(m))
         menu.add_command(label="Archive this message", command=lambda: self.archive_msgs(msg=m))
         if name and name != "Everyone":
@@ -2294,8 +2629,7 @@ class App:
                     txt.config(state="normal")
                     txt.delete("1.0", "end")
                     for segments, mtag in keep:
-                        for text, tag in segments:
-                            txt.insert("end", text, (tag, mtag) if tag else (mtag,))
+                        self.render_segments(txt, segments, mtag, self.line_msgs.get(mtag))
                     txt.see("end")
                     txt.config(state="disabled")
                 except tk.TclError:
@@ -2325,8 +2659,7 @@ class App:
         for txt in panel["texts"]:
             try:
                 txt.config(state="normal")
-                for text, tag in segments:
-                    txt.insert("end", text, (tag, mtag) if tag else (mtag,))  # plain text only
+                self.render_segments(txt, segments, mtag, m)
                 excess = int(txt.index("end-1c").split(".")[0]) - MSG_PANEL_LINES
                 if excess > 0:
                     txt.delete("1.0", f"{excess + 1}.0")
@@ -2485,10 +2818,13 @@ class App:
             txt.delete("1.0", "placeholder.last + 1c") if txt.tag_ranges("placeholder") else None
             when = datetime.datetime.fromtimestamp(m["t"]).strftime("%m/%d %H:%M")
             txt.insert("end", f"{when}  ", "time")
-            txt.insert("end", "Me" if m.get("mine") else m["from"], "me" if m.get("mine") else "who")
+            if m.get("mine"):
+                txt.insert("end", "Me", "me")
+            else:
+                self._insert_name(txt, m["from"], "who", m.get("fid"))  # clickable → sender's card
             if not m.get("mine") and m.get("to") == "Everyone":
                 txt.insert("end", " → Everyone", "time")
-            txt.insert("end", f": {m['text']}\n")  # text from strangers: plain text only
+            insert_rich(txt, f": {m['text']}\n")  # text from strangers: plain text; emoji enlarged
             txt.see("end")
             txt.config(state="disabled")
         except tk.TclError:
@@ -2497,7 +2833,7 @@ class App:
     def chat_note(self, txt, text, tag):
         try:
             txt.config(state="normal")
-            txt.insert("end", f"        {text}\n", tag)
+            insert_rich(txt, f"        {text}\n", tag)
             txt.see("end")
             txt.config(state="disabled")
         except tk.TclError:
@@ -2610,10 +2946,72 @@ class App:
             menu.add_command(label="Keep on clear (location test)"[:50], command=lambda: self.set_keep(iid, True))
         menu.add_separator()
         menu.add_command(label=f"Open {name}'s card"[:50], command=lambda: self.show_node_info(iid))
+        my_id = getattr(self, "last_me", (None,))[0]
+        if self.iface and not DEMO and re.fullmatch(r"![0-9a-f]{8}", iid or "") and iid != my_id:
+            # The radio doesn't reliably report favorite/ignore STATE back to the client, so we offer
+            # both actions rather than a toggle that could show the wrong label.
+            menu.add_separator()
+            menu.add_command(label="Favorite", command=lambda: self.node_favorite(iid, True))
+            menu.add_command(label="Unfavorite", command=lambda: self.node_favorite(iid, False))
+            menu.add_command(label="Ignore", command=lambda: self.node_ignore(iid, True))
+            menu.add_command(label="Un-ignore", command=lambda: self.node_ignore(iid, False))
+            menu.add_command(label="Remove from radio", command=lambda: self.node_remove(iid, name))
+            menu.add_separator()
+            menu.add_command(label="Request user info (key)", command=lambda: self.node_request(iid, "info"))
+            menu.add_command(label="Request position", command=lambda: self.node_request(iid, "position"))
+            menu.add_command(label="Request telemetry", command=lambda: self.node_request(iid, "telemetry"))
+            menu.add_command(label="Trace route", command=lambda: self.node_request(iid, "traceroute"))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
+
+    def node_favorite(self, nid, on):
+        self.radio_do(("Favoriting" if on else "Unfavoriting") + " node",
+                      lambda iface: (iface.localNode.setFavorite if on else iface.localNode.removeFavorite)(nid))
+
+    def node_ignore(self, nid, on):
+        self.radio_do(("Ignoring" if on else "Un-ignoring") + " node",
+                      lambda iface: (iface.localNode.setIgnored if on else iface.localNode.removeIgnored)(nid))
+
+    def node_remove(self, nid, name):
+        if not messagebox.askyesno("Remove node", f"Remove {name} from the radio's node database?"):
+            return
+        self.radio_do("Removing node", lambda iface: iface.localNode.removeNode(nid))
+
+    def node_request(self, nid, kind):
+        """On-demand ask one node for something: its public key / user info, position, telemetry, or a
+        traceroute. Replies arrive as normal packets and update the node's card when they land."""
+        if kind == "info":
+            self.request_key(nid, force=True)
+            self.note("Asked for the node's user info / key.", "me")
+            return
+
+        # All three are sent NON-BLOCKING via sendData. The library's helpers (sendPosition,
+        # sendTelemetry, sendTraceRoute) each call a waitForX() that blocks the thread and raises on
+        # timeout — so we send the request ourselves (wantResponse=True) and let the reply arrive as a
+        # normal packet that updates the node card / telemetry (traceroute via show_traceroute).
+        def fn(iface):
+            from meshtastic import mesh_pb2, portnums_pb2, telemetry_pb2
+            if kind == "position":
+                iface.sendData(mesh_pb2.Position(), destinationId=nid,
+                               portNum=portnums_pb2.PortNum.POSITION_APP, wantResponse=True, channelIndex=0)
+            elif kind == "telemetry":
+                iface.sendData(telemetry_pb2.Telemetry(), destinationId=nid,
+                               portNum=portnums_pb2.PortNum.TELEMETRY_APP, wantResponse=True, channelIndex=0)
+            elif kind == "traceroute":
+                try:
+                    hops = int(iface.localNode.localConfig.lora.hop_limit) or 7
+                except Exception:
+                    hops = 7
+                iface.sendData(mesh_pb2.RouteDiscovery(), destinationId=nid,
+                               portNum=portnums_pb2.PortNum.TRACEROUTE_APP,
+                               wantResponse=True, channelIndex=0, hopLimit=min(hops, 7))
+        labels = {"position": ("Requesting position", "Position requested"),
+                  "telemetry": ("Requesting telemetry", "Telemetry requested"),
+                  "traceroute": ("Tracing route", "Traceroute sent")}
+        doing, done = labels[kind]
+        self.radio_do(doing, fn, ok_msg=f"{done} — the reply will arrive shortly.")
 
     def reset_nodedb(self):
         """Wipe the radio's own node database so cleared nodes don't repopulate on the next sync."""
@@ -2634,6 +3032,28 @@ class App:
             except Exception:
                 log.warning("reset-nodedb failed", exc_info=True)
         threading.Thread(target=work, daemon=True, name="reset-nodedb").start()
+
+    def radio_do(self, label, fn, ok_msg=None, after=None):
+        """Run one radio write fn(iface) on a background thread so the UI never blocks on the link,
+        and report the outcome in the message panel. `after`, if given, runs on the UI thread on success.
+        All of a feature's device changes should happen inside a single fn so they can't interleave."""
+        if not self.iface or DEMO:
+            self.note("Not connected to a radio." if not DEMO else "That writes to the radio; not in demo mode.",
+                      "bad")
+            return
+        iface = self.iface
+        self.note(f"{label}…", "me")
+
+        def work():
+            try:
+                fn(iface)
+                log.info("radio op ok: %s", label)
+                self.q.put(("ui", lambda: (self.note(ok_msg or f"{label}: done.", "me"),
+                                           after() if after else None)))
+            except Exception as e:
+                log.warning("radio op failed: %s", label, exc_info=True)
+                self.q.put(("ui", lambda e=e: self.note(f"{label} failed: {e}"[:90], "bad")))
+        threading.Thread(target=work, daemon=True, name="radio-op").start()
 
     def clear_map_history(self):
         """Clear the History tab + the map, keeping your own node and any location-test nodes you
@@ -2904,12 +3324,16 @@ class App:
             for m in found:
                 when = datetime.datetime.fromtimestamp(m["t"]).strftime("%Y-%m-%d %H:%M")
                 txt.insert("end", f"{when}  ", "time")
-                txt.insert("end", str(m.get("from", "?")), "me" if m.get("mine") else "who")
+                if m.get("mine"):
+                    txt.insert("end", str(m.get("from", "?")), "me")
+                else:
+                    self._insert_name(txt, str(m.get("from", "?")), "who", m.get("fid"))
                 if m.get("to") not in (None, "Everyone"):
-                    txt.insert("end", f" → {m['to']}", "dm")
+                    txt.insert("end", " → ", "dm")
+                    self._insert_name(txt, str(m["to"]), "dm", m.get("tid"))
                 elif m.get("ch"):
                     txt.insert("end", f" #{m['ch']}", "time")
-                txt.insert("end", f": {m.get('text', '')}\n")  # plain text only
+                insert_rich(txt, f": {m.get('text', '')}\n")  # plain text; emoji enlarged
             if not found:
                 txt.insert("end", "No messages found.\n", "time")
             txt.see("end")
@@ -3178,7 +3602,8 @@ class App:
                           if a.get("name", "").lower().endswith(".exe") and "setup" in a.get("name", "").lower()), None)
             self.update_info = {"version": best.get("tag_name"), "page": best.get("html_url"),
                                 "url": asset.get("browser_download_url") if asset else None,
-                                "name": asset.get("name") if asset else None}
+                                "name": asset.get("name") if asset else None,
+                                "notes": (best.get("body") or "").strip()}
             self.q.put(("ui", self._announce_update))
         threading.Thread(target=work, daemon=True, name="update-check").start()
 
@@ -3222,9 +3647,65 @@ class App:
                 self.update_downloading = False
         threading.Thread(target=work, daemon=True, name="update-download").start()
 
+    def show_update_notes(self, info, action_label=None, action=None):
+        """A 'What's new in <version>' window: the release notes (scrollable), and either an action
+        button (install / download / open page) + Later, or just 'Got it' when used as a plain viewer.
+        Release notes come from the GitHub release body, or the bundled CHANGELOG for the viewer."""
+        win = tk.Toplevel(self.root, bg=BG)
+        win.title(f"What's new — {info['version']}")
+        win.transient(self.root)
+        tk.Label(win, text=f"Central Finite Curve {info['version']}", bg=BG, fg=ACCENT,
+                 font=("Segoe UI", 13, "bold")).pack(anchor="w", padx=16, pady=(14, 2))
+        tk.Label(win, text="What's new in this update:", bg=BG, fg=DIM,
+                 font=("Segoe UI", 9)).pack(anchor="w", padx=16, pady=(0, 6))
+        body = tk.Frame(win, bg=PANEL)
+        body.pack(fill="both", expand=True, padx=14)
+        txt = tk.Text(body, bg=PANEL, fg=FG, relief="flat", wrap="word", font=("Segoe UI", 9),
+                      width=66, height=18, padx=12, pady=10)
+        txt.insert("end", info.get("notes") or "See the releases page for details.")
+        txt.config(state="disabled")
+        sb = ttk.Scrollbar(body, orient="vertical", command=txt.yview)
+        txt.config(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        txt.pack(side="left", fill="both", expand=True)
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=14, pady=12)
+
+        if action:
+            def go():
+                win.destroy()
+                action()
+            tk.Button(bar, text=action_label, command=go, bg=ACCENT, fg="#000",
+                      relief="flat").pack(side="left")
+            tk.Button(bar, text="Later", command=win.destroy, bg=PANEL, fg=FG,
+                      relief="flat").pack(side="left", padx=6)
+        else:
+            tk.Button(bar, text="Got it", command=win.destroy, bg=ACCENT, fg="#000",
+                      relief="flat").pack(side="left")
+        tk.Button(bar, text="Full release page", bg=PANEL, fg=DIM, relief="flat",
+                  command=lambda: webbrowser.open(info.get("page") or (REPO_URL + "/releases"))).pack(side="right")
+        win.bind("<Escape>", lambda e: win.destroy())
+
+    def whatsnew_notes(self):
+        """This version's section from the bundled CHANGELOG (same text the update popup shows)."""
+        try:
+            text = open(CHANGELOG_PATH, encoding="utf-8").read()
+        except Exception:
+            return ""
+        m = re.search(r"(?ms)^##\s+" + re.escape(VERSION) + r"\b.*?(?=^##\s+|\Z)", text)
+        return m.group(0).strip() if m else ""
+
+    def show_whatsnew(self):
+        """Show this version's release notes in the same popup users see after an update."""
+        self.show_update_notes({"version": VERSION, "notes": self.whatsnew_notes(),
+                                "page": REPO_URL + "/releases"})
+
     def _offer_install(self, info, path):
         if self.cfg["sound"]:
             alert(self.cfg)
+        if info.get("notes"):  # big releases carry notes — show them with the install prompt
+            self.show_update_notes(info, "Install now", lambda: self._run_installer(path))
+            return
         if messagebox.askyesno("Update ready",
                                f"Central Finite Curve {info['version']} has been downloaded.\n\n"
                                "Install it now? The app closes for a few seconds and reopens "
@@ -3242,19 +3723,25 @@ class App:
             self.note("Checking for updates…", "me")
             return
         if not info.get("url") or not getattr(sys, "frozen", False):
-            webbrowser.open(info.get("page") or (REPO_URL + "/releases"))
+            # run from source (or no installer asset): show the notes, then open the releases page
+            self.show_update_notes(info, "Open releases page",
+                                   lambda: webbrowser.open(info.get("page") or (REPO_URL + "/releases")))
             return
         ready = getattr(self, "update_file", None)
         if ready and ready[0] == info["version"] and os.path.exists(ready[1]):
             self._run_installer(ready[1])  # already downloaded in the background
             return
-        if not messagebox.askyesno("Update Central Finite Curve",
-                                   f"Download and install {info['version']} now?\n\n"
-                                   "The app closes for a few seconds and reopens by itself.",
-                                   parent=self.root):
-            return
-        self.note(f"Downloading {info['version']}…", "me")
-        self._download_update(info, ask=False)
+
+        def download():
+            self.note(f"Downloading {info['version']}…", "me")
+            self._download_update(info, ask=False)
+        if info.get("notes"):
+            self.show_update_notes(info, "Download & install", download)
+        elif messagebox.askyesno("Update Central Finite Curve",
+                                  f"Download and install {info['version']} now?\n\n"
+                                  "The app closes for a few seconds and reopens by itself.",
+                                  parent=self.root):
+            download()
 
     def _run_installer(self, path):
         """Run the installer quietly (progress bar only, no wizard pages), then reopen the app.
@@ -3445,7 +3932,15 @@ class App:
             else:
                 self.note(f"✓ delivered to {who}" if err == "NONE" else f"✗ not delivered to {who} ({err})",
                           "me" if err == "NONE" else "dm")
-        if dec.get("portnum") == "TEXT_MESSAGE_APP" and "text" in dec:
+        if dec.get("portnum") == "TRACEROUTE_APP":
+            self.show_traceroute(packet, dec)
+        if dec.get("portnum") == "WAYPOINT_APP":
+            self.handle_waypoint(packet, dec)
+        if dec.get("portnum") == "TELEMETRY_APP" and frm:
+            self.capture_telemetry(frm, dec)
+        if dec.get("portnum") == "TEXT_MESSAGE_APP" and dec.get("emoji") and dec.get("replyId"):
+            self.note(f"{self.name(frm)} reacted {dec.get('text', '?')}", "me")  # tapback, not a new message
+        elif dec.get("portnum") == "TEXT_MESSAGE_APP" and "text" in dec:
             to = "Everyone" if packet.get("to") == 0xFFFFFFFF else self.name(packet.get("toId"))
             m = {"id": packet.get("id"), "t": packet.get("rxTime") or time.time(),
                  "from": self.name(frm), "to": to, "text": dec["text"],
@@ -3471,6 +3966,35 @@ class App:
             # big meshes make each refresh slower, so space them out: never more than ~10% of the time
             delay = min(5000, max(1000, int(self.refresh_cost * 10_000)))
             self.refresh_job = self.root.after(delay, self.batched_refresh)
+
+    def capture_telemetry(self, nid, dec):
+        """Flatten a telemetry packet's metric groups into one timestamped sample, kept per node this
+        session so the node card can chart them and show air-quality / power / local-stats values."""
+        tel = dec.get("telemetry") or {}
+        flat = {}
+        for grp in ("deviceMetrics", "environmentMetrics", "airQualityMetrics", "powerMetrics", "localStats"):
+            g = tel.get(grp)
+            if isinstance(g, dict):
+                flat.update({k: v for k, v in g.items() if isinstance(v, (int, float))})
+        if not flat:
+            return
+        t = tel.get("time") or time.time()
+        hist = self.telemetry.setdefault(nid, collections.deque(maxlen=TELEMETRY_KEEP))
+        hist.append((t, flat))
+        self.latest_metrics[nid] = flat
+
+    def show_traceroute(self, packet, dec):
+        """Render an incoming traceroute reply as a readable hop path in the message panel."""
+        tr = dec.get("traceroute") or {}
+        target = self.name(packet.get("fromId"))
+
+        def nm(num):
+            return self.name(f"!{num & 0xFFFFFFFF:08x}")
+        hops = [nm(n) for n in (tr.get("route") or [])]
+        path = " → ".join(["you"] + hops + [target]) if hops else f"you → {target} (direct)"
+        snr = tr.get("snrTowards") or []
+        snr_txt = f"  ·  link SNR {snr[-1] / 4:.1f} dB" if snr else ""
+        self.note(f"Traceroute to {target}: {path}{snr_txt}", "me")
 
     def batched_refresh(self):
         self.refresh_job = None
@@ -3653,18 +4177,42 @@ class App:
         except Exception:
             return ""
 
+    def preset_name(self):
+        """Our radio's LoRa modem preset, spelled as Meshtastic does (e.g. 'LongFast'), or None.
+        Returns None when the radio uses custom LoRa settings rather than a named preset."""
+        try:
+            lora = self.iface.localNode.localConfig.lora
+            if not getattr(lora, "use_preset", True):
+                return None  # custom bandwidth/SF/CR, not one of the named presets
+            from meshtastic import config_pb2
+            raw = config_pb2.Config.LoRaConfig.ModemPreset.Name(lora.modem_preset)
+            return "".join(w.capitalize() for w in raw.split("_"))  # LONG_FAST -> LongFast
+        except Exception:
+            return None
+
     def channel_list(self):
-        """[(index, label)] for every enabled channel on our radio; the primary is always first."""
+        """[(index, label)] for every enabled channel on our radio; the primary is always first.
+        An unnamed primary is shown by its modem-preset name (e.g. 'LongFast'), exactly as the
+        official Meshtastic clients do, so mesh users recognise the public default channel."""
         out = []
         try:
             for i, ch in enumerate(self.iface.localNode.channels):
                 if i and not getattr(ch, "role", 0):
                     continue  # role 0 = disabled slot
                 name = getattr(ch.settings, "name", "")
-                out.append((i, name or ("Primary" if i == 0 else f"Channel {i}")))
+                if not name:
+                    name = (self.preset_name() if i == 0 else None) or ("Primary" if i == 0
+                                                                         else f"Channel {i}")
+                out.append((i, name))
         except Exception:
             pass
         return out or [(0, "Primary")]
+
+    def primary_label(self):
+        """Display name of the primary channel (index 0) — e.g. 'LongFast'. Used for the
+        broadcast-target hint next to the Send bar."""
+        chans = self.channel_list()
+        return next((label for i, label in chans if i == 0), chans[0][1] if chans else "Primary")
 
     def channel_index(self, name):
         """Index of our radio's channel with this name, or 0 (the primary) if there isn't one."""
@@ -3839,6 +4387,21 @@ class App:
                     box["values"] = want
             except tk.TclError:
                 self.dest_boxes.remove(box)  # its window was closed
+        self.update_bcast_hint()
+
+    def update_bcast_hint(self):
+        """Show, next to the recipient box, what 'Everyone' means on this radio — a broadcast on the
+        primary channel (e.g. '→ everyone on #LongFast'). Switches to 'direct message' for a node."""
+        lbl = getattr(self, "bcast_hint", None)
+        if lbl is None:
+            return
+        try:
+            if self.dest.get() == "Everyone":
+                lbl.config(text=f"→ everyone on #{self.primary_label()}")
+            else:
+                lbl.config(text="→ direct message")
+        except tk.TclError:
+            pass
 
     def set_dest(self, nid):
         """Point the Message-to list at a node, adding it if it isn't listed (e.g. picked from History)."""
@@ -3849,6 +4412,7 @@ class App:
             match = [f"{name} [{nid}]"]
             self.dest["values"] = list(self.dest["values"]) + match
         self.dest.set(match[0])
+        self.update_bcast_hint()
         self.entry.focus_set()
 
     def sync_tree(self, tree, rows):
@@ -3938,6 +4502,19 @@ class App:
                 m = self.markers.pop(nid, None)  # pop(…, None): never KeyError if it already went
                 if m is not None:
                     m.delete()
+        # Precision circles can be switched off entirely; when on, also circle radio-heard nodes that
+        # blurred their position (precisionBits), not only internet-map nodes.
+        if not getattr(self, "precision_on", True):
+            accuracy = {}
+        elif self.iface:
+            nodes = self.iface.nodes or {}
+            for nid in points:
+                if nid in accuracy or nid == my_id:
+                    continue
+                pb = (nodes.get(nid, {}).get("position") or {}).get("precisionBits")
+                acc = precision_m(pb) if pb else 0
+                if acc and acc >= 150:
+                    accuracy[nid] = acc
         # faint circle showing how much an owner has blurred their location
         for nid in list(self.acc_polys):
             poly, key = self.acc_polys[nid]
@@ -4000,6 +4577,7 @@ class App:
                     icon=self.map.pin(color, outline), icon_anchor="s",
                     command=lambda m: self.show_node_info(m.data), data=nid)
         self.draw_trails(points)
+        self.draw_waypoints()
         if points and not self.map_fitted:
             self.fit_map()
             self.map_fitted = True
@@ -4059,6 +4637,72 @@ class App:
             if existing:
                 existing[0].delete()
             self.trail_paths[nid] = (self.map.set_path(pts, color=TRAIL, width=2), key)
+
+    # ---------- shared waypoints ----------
+    def add_waypoint_at(self, coords):
+        """Right-click → drop a waypoint at these map coords and broadcast it to the channel."""
+        if not self.iface or DEMO:
+            messagebox.showinfo("Waypoint",
+                                "Connect to a radio first." if not DEMO else "Not available in demo mode.")
+            return
+        lat, lon = coords
+        name = simpledialog.askstring("New waypoint", "Waypoint name:", parent=self.root)
+        if not name:
+            return
+        desc = simpledialog.askstring("New waypoint", "Description (optional):", parent=self.root) or ""
+        ch = self.channel_index(self.primary_label())
+
+        def fn(iface):
+            iface.sendWaypoint(name=name, description=desc, icon=0, expire=0,
+                               latitude=lat, longitude=lon, channelIndex=ch)
+        self.radio_do(f"Sending waypoint '{name}'", fn, ok_msg=f"Waypoint '{name}' shared.")
+
+    def handle_waypoint(self, packet, dec):
+        """Store/remove a received waypoint and redraw the map. expire in the past = tombstone/delete."""
+        wp = dec.get("waypoint") or {}
+        wid = wp.get("id")
+        if not wid:
+            return
+        lat = wp.get("latitudeI", 0) * 1e-7
+        lon = wp.get("longitudeI", 0) * 1e-7
+        expired = wp.get("expire") and wp["expire"] < time.time()
+        if expired or not wp.get("name") or not real_pos({"latitude": lat, "longitude": lon}):
+            self.waypoints.pop(wid, None)
+        else:
+            self.waypoints[wid] = {"name": wp.get("name", "?"), "desc": wp.get("description", ""),
+                                   "lat": lat, "lon": lon, "expire": wp.get("expire") or 0,
+                                   "from": self.name(packet.get("fromId"))}
+        self.draw_waypoints()
+
+    def draw_waypoints(self):
+        """Keep a diamond-ish marker on the map for each live waypoint; click one to delete it."""
+        if not self.map:
+            return
+        for wid in list(self.wp_markers):
+            if wid not in self.waypoints:
+                self.wp_markers.pop(wid).delete()
+        for wid, w in self.waypoints.items():
+            m = self.wp_markers.get(wid)
+            if m and m.position == (w["lat"], w["lon"]) and m.text == w["name"]:
+                continue
+            if m:
+                m.delete()
+            self.wp_markers[wid] = self.map.set_marker(
+                w["lat"], w["lon"], text=w["name"], text_color=WARN, font=("Segoe UI", 8, "bold"),
+                marker_color_circle=WARN, marker_color_outside="#000",
+                icon=self.map.pin(WARN, "#000"), icon_anchor="s",
+                command=lambda mk, i=wid: self.delete_waypoint(i), data=wid)
+
+    def delete_waypoint(self, wid):
+        w = self.waypoints.get(wid)
+        if not w or not self.iface or DEMO:
+            return
+        if not messagebox.askyesno("Delete waypoint", f"Delete waypoint '{w['name']}' for everyone?"):
+            return
+        self.radio_do(f"Deleting waypoint '{w['name']}'",
+                      lambda iface: iface.deleteWaypoint(wid),
+                      ok_msg="Waypoint deleted.", after=lambda: (self.waypoints.pop(wid, None),
+                                                                 self.draw_waypoints()))
 
     def cycle_list(self):
         # newest-heard first; "Nodes" = everything that isn't a repeater
@@ -4126,7 +4770,22 @@ class App:
         def num(v, fmt):
             return fmt.format(v) if isinstance(v, (int, float)) else None
 
+        if is_me:  # our own radio's region/preset come from its live config, not the internet map
+            rp = []
+            try:
+                from meshtastic import config_pb2
+                lora = self.iface.localNode.localConfig.lora
+                rp.append(config_pb2.Config.LoRaConfig.RegionCode.Name(lora.region))
+            except Exception:
+                pass
+            if self.preset_name():
+                rp.append(self.preset_name())
+            region_preset = " / ".join(x for x in rp if x and x != "UNSET") or None
+        else:
+            region_preset = " / ".join(x for x in (raw.get("region"), raw.get("modemPreset")) if x) or None
+
         batt = dm.get("batteryLevel", raw.get("batteryLevel"))
+        lm = self.latest_metrics.get(nid, {})  # air-quality / power / local-stats captured from telemetry
         acc = precision_m(p.get("precisionBits")) or o.get("acc")
         unlocated = nid in getattr(self, "unlocated", ())
         if unlocated:
@@ -4136,6 +4795,19 @@ class App:
         if lat is not None and (here or self.home()):
             dist = km_between(here or self.home(), (lat, lon))
             dist_txt = f"{dist:.2f} km / {dist * 0.621371:.2f} mi" + ("" if here else " from home")
+        # Hops away: always show this row for a node our radio heard (even when the value is unknown,
+        # which is the common case — the radio only reports it on packets that carry hop info).
+        hraw = radio.get("hopsAway")
+        if is_me:
+            hops_txt = "0 (this node)"
+        elif hraw == 0:
+            hops_txt = "0 (direct neighbour)"
+        elif isinstance(hraw, int):
+            hops_txt = f"{hraw} hop{'s' if hraw != 1 else ''}"
+        elif radio or h:
+            hops_txt = "unknown (not reported yet)"
+        else:
+            hops_txt = None  # internet-only node: hop distance to us is not meaningful
         sections = [
             ("Identity", [
                 ("Name", name),
@@ -4167,8 +4839,8 @@ class App:
                 ("SNR", num(radio.get("snr", h.get("snr")), "{:.2f} dB")),
                 ("RSSI", num(self.rssi.get(nid, h.get("rssi")), "{} dBm")),
                 ("Best RSSI", num(h.get("best_rssi"), "{} dBm")),
-                ("Hops away", radio.get("hopsAway")),
-                ("Region / preset", " / ".join(x for x in (raw.get("region"), raw.get("modemPreset")) if x) or None),
+                ("Hops away", hops_txt),
+                ("Region / preset", region_preset),
                 ("Default channel", {True: "yes", False: "no"}.get(raw.get("hasDefaultCh"))),
                 ("Nodes it hears", raw.get("onlineLocalNodes")),
             ]),
@@ -4183,10 +4855,99 @@ class App:
                 ("Temperature", num(env.get("temperature", raw.get("temperature")), "{:.1f} °C")),
                 ("Humidity", num(env.get("relativeHumidity", raw.get("relativeHumidity")), "{:.0f}%")),
                 ("Pressure", num(env.get("barometricPressure", raw.get("barometricPressure")), "{:.1f} hPa")),
+                ("Gas resistance", num(env.get("gasResistance"), "{:.0f} Ω")),
+                ("IAQ", lm.get("iaq")),
+            ]),
+            ("Air quality", [
+                ("PM1.0", num(lm.get("pm10Standard"), "{} µg/m³")),
+                ("PM2.5", num(lm.get("pm25Standard"), "{} µg/m³")),
+                ("PM10", num(lm.get("pm100Standard"), "{} µg/m³")),
+                ("CO₂", num(lm.get("co2"), "{} ppm")),
+            ]),
+            ("Power sensors", [
+                (f"Channel {c}", f"{lm[f'ch{c}Voltage']:.2f} V / {lm.get(f'ch{c}Current', 0):.0f} mA"
+                 if f"ch{c}Voltage" in lm else None) for c in (1, 2, 3)
+            ]),
+            ("Mesh stats (from node)", [
+                ("Online nodes", lm.get("numOnlineNodes")),
+                ("Total nodes", lm.get("numTotalNodes")),
+                ("Packets TX", lm.get("numPacketsTx")),
+                ("Packets RX", lm.get("numPacketsRx")),
+                ("Packets RX bad", lm.get("numRxBad")),
             ]),
         ]
         sections = [(s, [(k, v) for k, v in rows if v not in (None, "")]) for s, rows in sections]
         return name, [(s, rows) for s, rows in sections if rows], (lat, lon) if lat is not None else None
+
+    def card_charts(self, parent, nid):
+        """Draw tiny sparklines of this session's telemetry for the node, if we've captured enough."""
+        hist = self.telemetry.get(nid)
+        if not hist or len(hist) < 2:
+            return
+        series = []
+        for key, label, fmt in SPARK_SERIES:
+            pts = [v for _, s in hist if isinstance((v := s.get(key)), (int, float))]
+            if len(pts) >= 2:
+                series.append((label, fmt, pts))
+        if not series:
+            return
+        frame = tk.Frame(parent, bg=PANEL)
+        frame.pack(fill="x", padx=8, pady=(0, 4))
+        tk.Label(frame, text="TELEMETRY (this session)", fg=ACCENT, bg=PANEL,
+                 font=("Segoe UI", 9, "bold")).pack(anchor="w", padx=10, pady=(6, 2))
+        for label, fmt, vals in series:
+            row = tk.Frame(frame, bg=PANEL)
+            row.pack(fill="x", padx=10, pady=1)
+            tk.Label(row, text=label, fg=DIM, bg=PANEL, width=6, anchor="w",
+                     font=("Segoe UI", 8)).pack(side="left")
+            cv = tk.Canvas(row, width=160, height=22, bg=BG, highlightthickness=0)
+            cv.pack(side="left", padx=4)
+            lo, hi = min(vals), max(vals)
+            rng = (hi - lo) or 1
+            n = len(vals)
+            coords = []
+            for i, v in enumerate(vals):
+                coords += [2 + i * (156 / (n - 1)), 20 - (v - lo) / rng * 18]
+            cv.create_line(*coords, fill=ACCENT, width=1)
+            tk.Label(row, text=fmt.format(vals[-1]), fg=FG, bg=PANEL,
+                     font=("Segoe UI", 8)).pack(side="left")
+
+    def export_track(self, nid):
+        """Save a node's recorded position history as a GPX or CSV track file."""
+        track = self.history.get(nid, {}).get("track") or []
+        if not track:
+            self.note("No recorded track for this node yet.", "bad")
+            return
+        name = self.history.get(nid, {}).get("name", nid)
+        path = filedialog.asksaveasfilename(
+            parent=self.root, title="Export track", defaultextension=".gpx",
+            initialfile=f"{re.sub(r'[^A-Za-z0-9_-]+', '_', str(name))}_track.gpx",
+            filetypes=[("GPX track", "*.gpx"), ("CSV", "*.csv")])
+        if not path:
+            return
+
+        def esc(s):
+            return str(s).replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        try:
+            with open(path, "w", encoding="utf-8", newline="") as f:
+                if path.lower().endswith(".csv"):
+                    f.write("time,lat,lon\n")
+                    for lat, lon, t in track:
+                        ts = datetime.datetime.fromtimestamp(t).isoformat() if isinstance(t, (int, float)) else ""
+                        f.write(f"{ts},{lat:.6f},{lon:.6f}\n")
+                else:
+                    f.write('<?xml version="1.0" encoding="UTF-8"?>\n'
+                            '<gpx version="1.1" creator="Central Finite Curve">\n'
+                            f"<trk><name>{esc(name)}</name><trkseg>\n")
+                    for lat, lon, t in track:
+                        ts = (datetime.datetime.fromtimestamp(t).strftime("%Y-%m-%dT%H:%M:%SZ")
+                              if isinstance(t, (int, float)) else "")
+                        tnode = f"<time>{ts}</time>" if ts else ""
+                        f.write(f'<trkpt lat="{lat:.6f}" lon="{lon:.6f}">{tnode}</trkpt>\n')
+                    f.write("</trkseg></trk></gpx>\n")
+            self.note(f"Track exported to {os.path.basename(path)} ({len(track)} points).", "me")
+        except Exception as e:
+            self.note(f"Track export failed: {e}"[:80], "bad")
 
     def show_node_info(self, nid):
         title, sections, pos = self.node_details(nid)
@@ -4215,10 +4976,14 @@ class App:
         txt.config(yscrollcommand=sb.set)
         sb.pack(side="right", fill="y")
         txt.pack(side="left", fill="both", expand=True)
+        self.card_charts(win, nid)
 
         bar = tk.Frame(win, bg=BG)
         bar.pack(fill="x", padx=8, pady=8)
         btn = dict(bg=PANEL, fg=FG, relief="flat", activebackground=HOVER, font=("Segoe UI", 9))
+        if self.history.get(nid, {}).get("track"):
+            tk.Button(bar, text="Export track", command=lambda: self.export_track(nid), **btn).pack(
+                side="left", padx=(0, 6))
         if pos:
             def copy():
                 win.clipboard_clear()
@@ -4250,6 +5015,7 @@ class App:
                       height=7, width=56, state="disabled", padx=6, pady=4)
         for tag, colour in (("time", DIM), ("who", ACCENT), ("dm", WARN), ("me", GOOD)):
             txt.tag_configure(tag, foreground=colour)
+        self.setup_emoji(txt)
         txt.pack(fill="both", expand=True)
         row = tk.Frame(frame, bg=BG)
         row.pack(fill="x", pady=(6, 0))
@@ -4749,6 +5515,13 @@ class App:
 
     def toggle_trails(self):
         self.cfg["trails_on"] = bool(self.trails_var.get())
+        save_cfg(self.cfg)
+        self.update_map()
+
+    def toggle_circles(self):
+        """Show/hide the location-precision circles (how much a node has blurred its position)."""
+        self.precision_on = bool(self.circles_var.get())
+        self.cfg["precision_circles"] = self.precision_on
         save_cfg(self.cfg)
         self.update_map()
 
@@ -5313,6 +6086,7 @@ or 911 if someone is in danger) and to the nearest FAA Flight Standards District
             self.set_dest(sel[0])
         else:
             self.dest.set("Everyone")
+            self.update_bcast_hint()
             self.entry.focus_set()
 
     def send(self):
@@ -5321,6 +6095,21 @@ or 911 if someone is in danger) and to the nearest FAA Flight Standards District
         node_id = dest.rsplit("[", 1)[1].rstrip("]") if "[" in dest else "^all"
         if self.send_text(text, node_id):
             self.entry.delete(0, "end")
+
+    def quick_send(self, text):
+        """Send a one-tap canned message to whoever the recipient box points at."""
+        dest = self.dest.get()
+        node_id = dest.rsplit("[", 1)[1].rstrip("]") if "[" in dest else "^all"
+        self.send_text(text, node_id)
+
+    def send_bell(self):
+        """Send an alert ('bell') to the current recipient — rings on nodes with external-notification set."""
+        dest = self.dest.get()
+        node_id = dest.rsplit("[", 1)[1].rstrip("]") if "[" in dest else "^all"
+        who = self.iface.getLongName() if self.iface else "Alert"
+        self.radio_do("Sending alert",
+                      lambda iface: iface.sendAlert(f"🔔 {who or 'Alert'}", destinationId=node_id),
+                      ok_msg="Alert (bell) sent.")
 
     def send_text(self, text, node_id, name=None, channel=0):
         """Send a channel message (node_id "^all") or a direct message. True once it's handed to the radio."""
@@ -5706,10 +6495,333 @@ or 911 if someone is in danger) and to the nearest FAA Flight Standards District
 
         tk.Button(win, text="Save", command=apply, bg=ACCENT, fg="#000", relief="flat",
                   width=10).grid(row=25, column=1, sticky="e", padx=10, pady=10)
-        tk.Button(win, text="Send feedback…", command=self.open_feedback, bg=PANEL, fg=FG, relief="flat",
-                  font=("Segoe UI", 9)).grid(row=25, column=0, sticky="w", padx=10, pady=10)
+        extra = tk.Frame(win, bg=BG)
+        tk.Button(extra, text="Send feedback…", command=self.open_feedback, bg=PANEL, fg=FG, relief="flat",
+                  font=("Segoe UI", 9)).pack(side="left")
+        tk.Button(extra, text="What's new", command=self.show_whatsnew, bg=PANEL, fg=FG, relief="flat",
+                  font=("Segoe UI", 9)).pack(side="left", padx=(8, 0))
+        extra.grid(row=25, column=0, sticky="w", padx=10, pady=10)
         snd_box.bind("<<ComboboxSelected>>", lambda e: test())  # preview on pick
         win.protocol("WM_DELETE_WINDOW", apply)  # closing with X keeps changes too
+
+    def open_radio(self):
+        """Configure the radio itself: owner name, region and modem preset (LongFast etc.).
+        These write to the device. Changing region or preset can move you onto a different mesh —
+        nodes only hear each other when their region AND preset match."""
+        if not self.iface or DEMO:
+            messagebox.showinfo("Radio settings",
+                                "Connect to a radio first." if not DEMO else "Not available in demo mode.")
+            return
+        from meshtastic import config_pb2
+        Region = config_pb2.Config.LoRaConfig.RegionCode
+        Preset = config_pb2.Config.LoRaConfig.ModemPreset
+        try:
+            lora = self.iface.localNode.localConfig.lora
+            cur_region, cur_preset = Region.Name(lora.region), Preset.Name(lora.modem_preset)
+        except Exception:
+            cur_region, cur_preset = "UNSET", "LONG_FAST"
+        long_name = self.iface.getLongName() or ""
+        short_name = self.iface.getShortName() or ""
+
+        win = self.side_panel(width=470, bg=CARD, scroll=True)
+        win.title("Radio settings")
+        win.columnconfigure(1, weight=1)
+
+        def row(r, label, widget):
+            tk.Label(win, text=label, bg=BG, fg=FG).grid(row=r, column=0, sticky="w", padx=10, pady=6)
+            widget.grid(row=r, column=1, sticky="we", padx=10, pady=6)
+
+        tk.Label(win, text="IDENTITY", bg=BG, fg=DIM, font=("Segoe UI", 8, "bold")).grid(
+            row=0, column=0, sticky="w", padx=10, pady=(10, 0))
+        ln_var, sn_var = tk.StringVar(value=long_name), tk.StringVar(value=short_name)
+        row(1, "Long name", tk.Entry(win, textvariable=ln_var, bg=PANEL, fg=FG, insertbackground=FG))
+        row(2, "Short name (≤4)", tk.Entry(win, textvariable=sn_var, width=8, bg=PANEL, fg=FG,
+                                           insertbackground=FG))
+
+        tk.Label(win, text="LORA RADIO", bg=BG, fg=DIM, font=("Segoe UI", 8, "bold")).grid(
+            row=3, column=0, sticky="w", padx=10, pady=(12, 0))
+        regions = [n for n, _ in sorted(Region.items(), key=lambda kv: kv[1])]
+        presets = [n for n, _ in sorted(Preset.items(), key=lambda kv: kv[1])]
+        pretty = {n: "".join(w.capitalize() for w in n.split("_")) for n in presets}
+        pretty_rev = {v: k for k, v in pretty.items()}
+        region_var = tk.StringVar(value=cur_region)
+        preset_var = tk.StringVar(value=pretty.get(cur_preset, cur_preset))
+        row(4, "Region", ttk.Combobox(win, textvariable=region_var, state="readonly", width=14,
+                                      values=regions))
+        row(5, "Modem preset", ttk.Combobox(win, textvariable=preset_var, state="readonly", width=16,
+                                            values=[pretty[n] for n in presets]))
+        tk.Label(win, text="LongFast is the public default channel everyone shares. Changing region or "
+                           "preset can move you onto a different mesh — other nodes only hear you if their "
+                           "region AND preset match yours.",
+                 bg=BG, fg=DIM, font=("Segoe UI", 8), justify="left", wraplength=430).grid(
+            row=6, column=0, columnspan=2, sticky="w", padx=10, pady=(0, 6))
+
+        def apply():
+            new_long, new_short = ln_var.get().strip(), sn_var.get().strip()[:4]
+            new_region, new_preset = region_var.get(), pretty_rev.get(preset_var.get(), cur_preset)
+            owner_changed = new_long != long_name or new_short != short_name
+            lora_changed = new_region != cur_region or new_preset != cur_preset
+            if not (owner_changed or lora_changed):
+                self.note("Radio settings: nothing changed.", "me")
+                win.destroy()
+                return
+            win.destroy()
+
+            def fn(iface):
+                if owner_changed:
+                    iface.localNode.setOwner(new_long or None, new_short or None)
+                if lora_changed:
+                    lc = iface.localNode.localConfig.lora
+                    lc.use_preset = True
+                    lc.region = Region.Value(new_region)
+                    lc.modem_preset = Preset.Value(new_preset)
+                    iface.localNode.writeConfig("lora")
+            self.radio_do("Updating radio", fn,
+                          ok_msg="Radio updated." + (" It may reboot and reconnect." if lora_changed else ""))
+
+        btns = tk.Frame(win, bg=BG)
+        tk.Button(btns, text="Apply to radio", command=apply, bg=ACCENT, fg="#000",
+                  relief="flat").pack(side="left")
+        tk.Button(btns, text="Cancel", command=win.destroy, bg=PANEL, fg=FG, relief="flat").pack(
+            side="left", padx=6)
+        tk.Button(btns, text="Manage channels…", command=self.open_channels, bg=PANEL, fg=FG,
+                  relief="flat").pack(side="left", padx=(16, 0))
+        btns.grid(row=7, column=0, columnspan=2, sticky="w", padx=10, pady=10)
+
+    @staticmethod
+    def psk_desc(psk):
+        """Short human label for a channel key's protection level."""
+        if not psk:
+            return "none"
+        if psk == b"\x01":
+            return "default"
+        return {16: "AES128", 32: "AES256"}.get(len(psk), f"custom {len(psk)}B")
+
+    def open_channels(self):
+        """Add / edit / delete the radio's channels, set their keys (PSK), mute, position precision and
+        MQTT up/downlink, and share the whole channel set as a Meshtastic URL + QR (or import one)."""
+        if not self.iface or DEMO:
+            messagebox.showinfo("Channels",
+                                "Connect to a radio first." if not DEMO else "Not available in demo mode.")
+            return
+        from meshtastic import channel_pb2
+        import base64
+        Role = channel_pb2.Channel.Role
+
+        win = self.side_panel(width=500, bg=CARD, scroll=True)
+        win.title("Channels")
+
+        def chan(i):
+            return self.iface.localNode.channels[i]
+
+        tk.Label(win, text="CHANNELS ON THIS RADIO", bg=BG, fg=DIM, font=("Segoe UI", 8, "bold")).pack(
+            anchor="w", padx=10, pady=(10, 2))
+        tree = ttk.Treeview(win, columns=("idx", "name", "role", "key"), show="headings", height=7)
+        for c, lbl, w in (("idx", "#", 28), ("name", "Name", 190), ("role", "Role", 90), ("key", "Key", 80)):
+            tree.heading(c, text=lbl)
+            tree.column(c, width=w, anchor="w")
+        tree.pack(fill="x", padx=10)
+
+        def reload_list():
+            tree.delete(*tree.get_children())
+            for i in range(len(self.iface.localNode.channels)):
+                ch = chan(i)
+                if i and ch.role == 0:
+                    continue  # disabled secondary slot
+                nm = ch.settings.name or (self.preset_name() if i == 0 else "") or (
+                    "Primary" if i == 0 else f"Channel {i}")
+                tree.insert("", "end", iid=str(i),
+                            values=(i, nm, Role.Name(ch.role), self.psk_desc(ch.settings.psk)))
+
+        # ---- edit form ----
+        form = tk.Frame(win, bg=BG)
+        form.pack(fill="x", padx=10, pady=(8, 4))
+        form.columnconfigure(1, weight=1)
+        name_v = tk.StringVar()
+        key_v = tk.StringVar()
+        custom_v = tk.StringVar()
+        up_v = tk.BooleanVar()
+        down_v = tk.BooleanVar()
+        mute_v = tk.BooleanVar()
+        prec_v = tk.StringVar()
+        KEY_CHOICES = ["none (open)", "default (public)", "AES128 (random)", "AES256 (random)", "custom (base64)"]
+
+        def frow(r, label, widget):
+            tk.Label(form, text=label, bg=BG, fg=FG).grid(row=r, column=0, sticky="w", pady=3)
+            widget.grid(row=r, column=1, sticky="we", pady=3)
+
+        frow(0, "Name", tk.Entry(form, textvariable=name_v, bg=PANEL, fg=FG, insertbackground=FG))
+        frow(1, "Key", ttk.Combobox(form, textvariable=key_v, state="readonly", values=KEY_CHOICES, width=20))
+        frow(2, "Custom key (base64)", tk.Entry(form, textvariable=custom_v, bg=PANEL, fg=FG,
+                                                insertbackground=FG))
+        frow(3, "Position precision (0–32)", tk.Entry(form, textvariable=prec_v, width=6, bg=PANEL, fg=FG,
+                                                      insertbackground=FG))
+        checks = tk.Frame(form, bg=BG)
+        tk.Checkbutton(checks, text="MQTT uplink", variable=up_v, bg=BG, fg=FG, selectcolor=PANEL,
+                       activebackground=BG).pack(side="left")
+        tk.Checkbutton(checks, text="MQTT downlink", variable=down_v, bg=BG, fg=FG, selectcolor=PANEL,
+                       activebackground=BG).pack(side="left", padx=(8, 0))
+        tk.Checkbutton(checks, text="Muted", variable=mute_v, bg=BG, fg=FG, selectcolor=PANEL,
+                       activebackground=BG).pack(side="left", padx=(8, 0))
+        checks.grid(row=4, column=0, columnspan=2, sticky="w", pady=3)
+
+        def load_form(i):
+            ch = chan(i)
+            s = ch.settings
+            name_v.set(s.name)
+            key_v.set({b"": "none (open)", b"\x01": "default (public)"}.get(
+                bytes(s.psk), {16: "AES128 (random)", 32: "AES256 (random)"}.get(len(s.psk), "custom (base64)")))
+            custom_v.set(base64.b64encode(bytes(s.psk)).decode() if s.psk and bytes(s.psk) not in (b"\x01",)
+                         and len(s.psk) not in (16, 32) else "")
+            up_v.set(s.uplink_enabled)
+            down_v.set(s.downlink_enabled)
+            mute_v.set(s.module_settings.is_muted)
+            prec_v.set(str(s.module_settings.position_precision))
+
+        def on_select(_=None):
+            sel = tree.selection()
+            if sel:
+                load_form(int(sel[0]))
+        tree.bind("<<TreeviewSelect>>", on_select)
+
+        def build_psk():
+            choice = key_v.get()
+            if choice.startswith("none"):
+                return b""
+            if choice.startswith("default"):
+                return b"\x01"
+            if choice.startswith("AES128"):
+                return os.urandom(16)
+            if choice.startswith("AES256"):
+                return os.urandom(32)
+            return base64.b64decode(custom_v.get().strip() + "===")  # pad-tolerant
+
+        def save_channel():
+            sel = tree.selection()
+            if not sel:
+                self.note("Pick a channel to edit first (or Add new).", "bad")
+                return
+            i = int(sel[0])
+            try:
+                psk = build_psk()
+                prec = max(0, min(32, int(prec_v.get() or 0)))
+            except Exception as e:
+                self.note(f"Bad channel field: {e}"[:80], "bad")
+                return
+            nm, up, dn, mute = name_v.get().strip(), up_v.get(), down_v.get(), mute_v.get()
+
+            def fn(iface):
+                ch = iface.localNode.channels[i]
+                ch.settings.name = nm
+                ch.settings.psk = psk
+                ch.settings.uplink_enabled = up
+                ch.settings.downlink_enabled = dn
+                ch.settings.module_settings.is_muted = mute
+                ch.settings.module_settings.position_precision = prec
+                if i and ch.role == 0:
+                    ch.role = Role.Value("SECONDARY")
+                iface.localNode.writeChannel(i)
+            self.radio_do(f"Saving channel {i}", fn, after=reload_list)
+
+        def add_channel():
+            chans = self.iface.localNode.channels
+            free = next((i for i in range(1, len(chans)) if chans[i].role == 0), None)
+            if free is None:
+                self.note("All 8 channel slots are in use.", "bad")
+                return
+
+            def fn(iface):
+                ch = iface.localNode.channels[free]
+                ch.role = Role.Value("SECONDARY")
+                ch.settings.name = f"Channel {free}"
+                ch.settings.psk = os.urandom(32)
+                iface.localNode.writeChannel(free)
+            self.radio_do(f"Adding channel {free}", fn, after=lambda: (reload_list(),
+                          tree.selection_set(str(free)), on_select()))
+
+        def delete_channel():
+            sel = tree.selection()
+            if not sel:
+                return
+            i = int(sel[0])
+            if i == 0:
+                self.note("The primary channel can't be deleted.", "bad")
+                return
+            if not messagebox.askyesno("Delete channel", f"Delete channel {i} from the radio?", parent=win):
+                return
+            self.radio_do(f"Deleting channel {i}", lambda iface: iface.localNode.deleteChannel(i),
+                          after=reload_list)
+
+        bar = tk.Frame(win, bg=BG)
+        bar.pack(fill="x", padx=10, pady=(2, 6))
+        tk.Button(bar, text="Save channel", command=save_channel, bg=ACCENT, fg="#000",
+                  relief="flat").pack(side="left")
+        tk.Button(bar, text="Add", command=add_channel, bg=PANEL, fg=FG, relief="flat").pack(
+            side="left", padx=6)
+        tk.Button(bar, text="Delete", command=delete_channel, bg=PANEL, fg=BAD, relief="flat").pack(
+            side="left")
+
+        # ---- share + import ----
+        tk.Label(win, text="SHARE / IMPORT", bg=BG, fg=DIM, font=("Segoe UI", 8, "bold")).pack(
+            anchor="w", padx=10, pady=(10, 2))
+        tk.Button(win, text="Share all channels (URL + QR)…", command=self.share_channels, bg=PANEL,
+                  fg=FG, relief="flat").pack(anchor="w", padx=10)
+        imp = tk.Frame(win, bg=BG)
+        imp.pack(fill="x", padx=10, pady=(6, 10))
+        url_v = tk.StringVar()
+        add_only = tk.BooleanVar(value=True)
+        tk.Entry(imp, textvariable=url_v, bg=PANEL, fg=FG, insertbackground=FG).pack(fill="x")
+        tk.Checkbutton(imp, text="Add to my channels (uncheck to REPLACE all)", variable=add_only, bg=BG,
+                       fg=FG, selectcolor=PANEL, activebackground=BG).pack(anchor="w", pady=(4, 2))
+
+        def do_import():
+            url = url_v.get().strip()
+            if "meshtastic" not in url or "/e/" not in url and "#" not in url:
+                self.note("Paste a Meshtastic channel URL (meshtastic.org/e/#…).", "bad")
+                return
+            self.radio_do("Importing channels",
+                          lambda iface: iface.localNode.setURL(url, addOnly=add_only.get()),
+                          ok_msg="Channels imported.", after=reload_list)
+        tk.Button(imp, text="Import from URL", command=do_import, bg=ACCENT, fg="#000",
+                  relief="flat").pack(anchor="w")
+
+        reload_list()
+
+    def share_channels(self):
+        """Show the radio's channel-set URL and a QR code so another node can scan or paste it."""
+        if not self.iface or DEMO:
+            return
+        try:
+            url = self.iface.localNode.getURL(includeAll=True)
+        except Exception as e:
+            self.note(f"Couldn't build share URL: {e}"[:80], "bad")
+            return
+        win = tk.Toplevel(self.root, bg=BG)
+        win.title("Share channels")
+        win.transient(self.root)
+        tk.Label(win, text="Scan this on another Meshtastic device, or copy the URL:", bg=BG, fg=FG,
+                 font=("Segoe UI", 9), wraplength=360, justify="left").pack(padx=14, pady=(14, 8))
+        try:
+            import qrcode
+            from PIL import ImageTk
+            img = qrcode.make(url, box_size=6, border=2).get_image()
+            photo = ImageTk.PhotoImage(img)
+            lbl = tk.Label(win, image=photo, bg="white", bd=0)
+            lbl.image = photo  # keep a reference
+            lbl.pack(padx=14)
+        except Exception:
+            log.warning("QR render failed", exc_info=True)
+        ent = tk.Entry(win, bg=PANEL, fg=FG, insertbackground=FG, width=52)
+        ent.insert(0, url)
+        ent.configure(state="readonly")
+        ent.pack(padx=14, pady=10, fill="x")
+
+        def copy():
+            self.root.clipboard_clear()
+            self.root.clipboard_append(url)
+            copy_btn.config(text="Copied!")
+        copy_btn = tk.Button(win, text="Copy URL", command=copy, bg=ACCENT, fg="#000", relief="flat")
+        copy_btn.pack(pady=(0, 14))
 
     def quit(self):
         self.quitting = True  # stops pump() touching widgets that are about to go
