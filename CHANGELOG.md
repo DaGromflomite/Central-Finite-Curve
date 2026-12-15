@@ -1,5 +1,30 @@
 # Changelog
 
+## 1.0.0 — 2026-12-15
+
+**First stable release.** After weeks of daily use on real radios, Central Finite Curve is now a
+complete day-to-day Meshtastic client *and* a live drone / airspace awareness tool — so it's leaving
+beta. If you're coming from an earlier beta, this bundles everything below.
+
+- **A full Meshtastic client.** Set up your radio from the app (📡): node name, **region**, **modem
+  preset**; and manage channels — add/edit/delete/disable, encryption, mute, position precision,
+  MQTT, **share as a link + QR code** or **import** one. The primary channel and the **Everyone**
+  target are labelled by your preset (e.g. **LongFast**), so you always know which mesh you're on.
+- **Messaging, done properly.** Direct and channel messages with delivery reports and **resend**;
+  **emoji reactions** (tapbacks); **quick-chat** buttons and an alert **🔔 Bell**; emoji shown large
+  with a hover label; and **clickable node names** that open the node's card.
+- **Know your mesh.** **Trace route** to any node with the hop path and per-hop signal; request a
+  node's user info/key, position or telemetry; **favorite / ignore / remove** nodes; **shared
+  waypoints** on the map; telemetry on node cards (battery, voltage, air quality, power, mesh stats)
+  with **sparkline charts**, and **export a node's track to GPX/CSV**.
+- **A live map.** Nodes drop off about an hour after their last transmission; no-GPS nodes are
+  listed (**Active · no GPS**) rather than faked onto the map; **movement trails** and location
+  **circles**; internet nodes that follow where you pan; aircraft (ADS-B) and US airspace layers.
+- **Drone Remote ID tracking.** Flight path, pilot marker, manufacturer from the MAC, conflict and
+  no-fly-zone awareness, and a printable incident report.
+- **Keeps itself up to date**, shows release notes when it updates, and has hover tooltips on every
+  icon. Light on the PC (~100 MB, well under 1% CPU). Windows installer; macOS experimental.
+
 ## 0.8.0-beta — 2026-12-15
 
 This release closes the gap with the official Meshtastic apps for everyday use — you can now set up
