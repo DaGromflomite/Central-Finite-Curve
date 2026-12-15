@@ -162,7 +162,9 @@ $tag = "v$Version"
 $notesFile = Join-Path $root "dist\release-notes-$Version.md"
 $section = $null
 if (Test-Path "CHANGELOG.md") {
-    $changelog = Get-Content "CHANGELOG.md" -Raw
+    # Read as UTF-8 explicitly: Get-Content -Raw on PS 5.1 decodes as the system ANSI codepage,
+    # which mangles em-dashes, °, ₂ and emoji in the notes into mojibake (â€" etc.).
+    $changelog = [System.IO.File]::ReadAllText((Join-Path $root "CHANGELOG.md"))
     $escaped = [regex]::Escape($Version)
     $m = [regex]::Match($changelog, "(?ms)^##\s+$escaped\b.*?(?=^##\s+|\z)")
     if ($m.Success) { $section = $m.Value.Trim() }
@@ -176,8 +178,15 @@ if (-not $section) {
 [System.IO.File]::WriteAllText($notesFile, $section, (New-Object System.Text.UTF8Encoding($false)))
 Ok "Release notes prepared from CHANGELOG ($($section.Length) chars): $notesFile"
 
+# Does the release already exist? Run the check with ErrorActionPreference relaxed: under "Stop"
+# (set at the top) gh writing "release not found" to stderr is wrapped as a terminating error and
+# would kill the script before it ever reaches the create branch.
+$prevEAP = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
 gh release view $tag 1>$null 2>$null
-if ($LASTEXITCODE -eq 0) {
+$releaseExists = ($LASTEXITCODE -eq 0)
+$ErrorActionPreference = $prevEAP
+if ($releaseExists) {
     Ok "Release $tag exists - updating notes + uploading assets (clobber)"
     gh release edit $tag --notes-file $notesFile
     if ($LASTEXITCODE -ne 0) { Die "Updating release notes failed." }
