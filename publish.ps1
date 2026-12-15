@@ -121,6 +121,11 @@ $setup = Join-Path $root "dist\CentralFiniteCurve-Setup-$Version.exe"
 if (-not (Test-Path $setup)) { Die "Expected installer not produced: $setup" }
 Ok "Installer built: $setup"
 
+# Unversioned copy, so README's static link releases/latest/download/CentralFiniteCurve-Setup.exe works.
+$setupLatest = Join-Path $root "dist\CentralFiniteCurve-Setup.exe"
+Copy-Item $setup $setupLatest -Force
+Ok "Unversioned installer copy: $setupLatest"
+
 # ---------------------------------------------------------------- 4. portable zip
 Step "Package portable build (zip)"
 $zip = Join-Path $root "dist\CentralFiniteCurve-windows.zip"
@@ -188,15 +193,18 @@ $releaseExists = ($LASTEXITCODE -eq 0)
 $ErrorActionPreference = $prevEAP
 if ($releaseExists) {
     Ok "Release $tag exists - updating notes + uploading assets (clobber)"
-    gh release edit $tag --notes-file $notesFile
+    # --latest so GitHub's Latest badge + releases/latest/download/ point here (betas included: these
+    # ARE the only releases, and installed clients + the README link both rely on 'latest' resolving).
+    gh release edit $tag --notes-file $notesFile --latest --prerelease=false
     if ($LASTEXITCODE -ne 0) { Die "Updating release notes failed." }
-    gh release upload $tag $setup $zip --clobber
+    gh release upload $tag $setup $setupLatest $zip --clobber
     if ($LASTEXITCODE -ne 0) { Die "Asset upload failed." }
 } else {
-    # Creates the tag at current HEAD and the pre-release in one go.
-    gh release create $tag "$setup" "$zip" --prerelease --title "Central Finite Curve $Version" --notes-file $notesFile
+    # Creates the tag at current HEAD and the release in one go. --latest (not --prerelease) so the
+    # README's releases/latest/download link and the Latest badge resolve to this build.
+    gh release create $tag "$setup" "$setupLatest" "$zip" --latest --title "Central Finite Curve $Version" --notes-file $notesFile
     if ($LASTEXITCODE -ne 0) { Die "gh release create failed." }
-    Ok "Pre-release $tag created with installer + zip attached"
+    Ok "Release $tag created with versioned + unversioned installer + zip attached"
 }
 
 $repoUrl = gh repo view --json url -q .url
